@@ -173,3 +173,40 @@ def test_expand_labels_black_border_every_line_seeded():
         eps = 1e-5
         assert np.all(out3[d_border3 < d_seed3 - eps] == 0)
         assert np.all(out3[d_seed3 < d_border3 - eps] != 0)
+
+
+def test_expand_labels_small_arrays_parallel():
+    """Regression: chunked dispatch used to produce an empty tail chunk whose
+    begin exceeded `total` on small arrays with parallel > 1, making
+    end - begin underflow in the memcpy copy-out (SIGSEGV/SIGBUS). Runs in a
+    subprocess so a regression surfaces as a test failure, not a dead pytest."""
+    import subprocess
+    import sys
+    import textwrap
+
+    sweep = textwrap.dedent("""
+        import numpy as np
+        import edt
+
+        rng = np.random.default_rng(0)
+        for shape in [(5,), (7, 6), (1, 7, 6), (3, 4, 5), (2, 3, 2, 2)]:
+            total = int(np.prod(shape))
+            for density in (0.2, 1.0):
+                a = np.zeros(shape, np.uint32)
+                k = max(1, int(density * total))
+                a.ravel()[rng.choice(total, size=k, replace=False)] = \\
+                    rng.integers(1, 100, k)
+                ref = edt.expand_labels(a, parallel=1)
+                ref_l, ref_f = edt.expand_labels(
+                    a, parallel=1, return_features=True)
+                for par in (2, 3, 8):
+                    out = edt.expand_labels(a, parallel=par)
+                    assert np.array_equal(out, ref), (shape, density, par)
+                    lbl, feats = edt.expand_labels(
+                        a, parallel=par, return_features=True)
+                    assert np.array_equal(lbl, ref_l), (shape, density, par)
+                    assert np.array_equal(feats, ref_f), (shape, density, par)
+        raise SystemExit(0)
+    """)
+    result = subprocess.run([sys.executable, "-c", sweep], timeout=300)
+    assert result.returncode == 0

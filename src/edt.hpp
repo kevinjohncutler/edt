@@ -198,8 +198,12 @@ inline void dispatch_parallel(size_t threads, size_t total, size_t max_chunks, F
         work(size_t(0), total);
         return;
     }
-    const size_t n_chunks = std::min(max_chunks, total);
-    const size_t chunk_sz = (total + n_chunks - 1) / n_chunks;
+    // Recompute n_chunks from the rounded-up chunk size so no chunk starts
+    // past `total` (an empty tail chunk would make end - begin underflow in
+    // size_t for memcpy-style work functions).
+    const size_t chunk_sz = (total + std::min(max_chunks, total) - 1)
+                            / std::min(max_chunks, total);
+    const size_t n_chunks = (total + chunk_sz - 1) / chunk_sz;
 
 #ifdef EDT_ENABLE_BENCH_BACKENDS
     const PoolBackend backend = pool_backend();
