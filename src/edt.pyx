@@ -694,15 +694,34 @@ try:
 except ImportError:
     legacy = None
 
+def _expand_check_labels(arr):
+    """Reject label values that cannot round-trip through uint32."""
+    kind = arr.dtype.kind
+    if kind == 'f':
+        raise ValueError(
+            "expand_labels requires an integer or boolean label array; "
+            "cast explicitly first (e.g. arr.astype(np.uint32)).")
+    if arr.size == 0 or kind not in 'iu':
+        return
+    if kind == 'i' and int(arr.min()) < 0:
+        raise ValueError(
+            "expand_labels requires non-negative labels (stored as uint32).")
+    if arr.dtype.itemsize == 8 and int(arr.max()) > 0xFFFFFFFF:
+        raise ValueError(
+            "label values exceed the uint32 range (labels are stored as uint32).")
+
+
 def expand_labels(data, anisotropy=None, black_border=False, int parallel=1, return_features=False):
     """Expand nonzero labels to zeros by nearest-neighbor in Euclidean metric (ND).
 
     Parameters
     ----------
     data : ndarray
-        Input array; nonzero elements are seeds whose values are the labels.
+        Integer or boolean array; nonzero elements are seeds whose values
+        are the labels. Values must be non-negative and fit in uint32.
     anisotropy : float or sequence of float, optional
-        Per-axis voxel size (default 1.0 for all axes).
+        Per-axis voxel size (default 1.0 for all axes); must be positive
+        and finite.
     black_border : bool, optional
         Treat image edges as background (default False).
     parallel : int, optional
@@ -735,9 +754,11 @@ def expand_labels(data, anisotropy=None, black_border=False, int parallel=1, ret
 
     arr = np.asarray(data)
     _check_dims(arr.ndim)
+    _expand_check_labels(arr)
     if arr.dtype == np.int32:
-        # Same width — reinterpret without copy; label values are non-negative so
-        # bit patterns are identical to the uint32 representation.
+        # Same width — reinterpret without copy; label values are non-negative
+        # (validated above) so bit patterns are identical to the uint32
+        # representation.
         arr, is_fortran = _prepare_array(arr, np.int32)
         arr = arr.view(np.uint32)
     else:
@@ -745,6 +766,19 @@ def expand_labels(data, anisotropy=None, black_border=False, int parallel=1, ret
     nd = arr.ndim
 
     anis = _normalize_anisotropy(anisotropy, nd)
+    # The expand kernels compute squared distances in float32; reject
+    # anisotropies whose square is non-finite (or non-positive values),
+    # which would otherwise silently produce all-background output.
+    # The expand kernels square the anisotropy in float32: reject squares
+    # that overflow (> ~3.4e38, float32 max) or flush to subnormal/zero
+    # (< ~1.2e-38, float32 min normal), either of which degenerates the
+    # distance field into all-background output.
+    for w in anis:
+        if not (w > 0.0 and 1.2e-38 < w * w < 3.4e38):
+            raise ValueError(
+                f"anisotropy values must be positive with a finite, "
+                f"non-vanishing float32 square (roughly 1.1e-19 to "
+                f"1.8e19); got {w}")
 
     # For F-contiguous arrays, reverse shape and anisotropy so C++ sees a
     # C-order array of reversed shape — same memory, no copy.

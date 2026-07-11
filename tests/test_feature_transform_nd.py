@@ -210,3 +210,29 @@ def test_expand_labels_small_arrays_parallel():
     """)
     result = subprocess.run([sys.executable, "-c", sweep], timeout=300)
     assert result.returncode == 0
+
+
+def test_expand_labels_input_validation():
+    """Inputs that would silently corrupt are rejected instead: float labels
+    truncate (0.5 -> background), negative ints reinterpret, 64-bit labels
+    above uint32 range truncate, and non-positive/non-finite anisotropies
+    (or squares overflowing float32) poison the distance field."""
+    import pytest
+
+    f = np.zeros((5, 5), dtype=np.float32); f[1, 1] = 0.5
+    with pytest.raises(ValueError):
+        edt.expand_labels(f)
+    neg = np.zeros((5, 5), dtype=np.int32); neg[1, 1] = -3
+    with pytest.raises(ValueError):
+        edt.expand_labels(neg)
+    big = np.zeros((5, 5), dtype=np.uint64); big[1, 1] = 2**33
+    with pytest.raises(ValueError):
+        edt.expand_labels(big)
+    ok = np.zeros((5, 5), dtype=np.uint32); ok[1, 1] = 4
+    for bad in [(0.0, 1.0), (-1.0, 1.0), (float("nan"), 1.0), (1e30, 1e30),
+                (1e-30, 1e-30)]:
+        with pytest.raises(ValueError):
+            edt.expand_labels(ok, anisotropy=bad)
+    # In-range 64-bit labels still work.
+    ok64 = np.zeros((5, 5), dtype=np.uint64); ok64[1, 1] = 7
+    assert np.all(np.asarray(edt.expand_labels(ok64)) == 7)
