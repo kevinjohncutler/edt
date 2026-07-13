@@ -236,3 +236,28 @@ def test_expand_labels_input_validation():
     # In-range 64-bit labels still work.
     ok64 = np.zeros((5, 5), dtype=np.uint64); ok64[1, 1] = 7
     assert np.all(np.asarray(edt.expand_labels(ok64)) == 7)
+
+
+def test_expand_labels_black_border_features():
+    """With black_border=True, feature indices are meaningful only for voxels
+    whose output label is nonzero: there they reference a seed carrying
+    exactly that label. (Background voxels' features may reference non-seed
+    positions in ND; in 1D they always point at the nearest seed.)"""
+    rng = np.random.default_rng(11)
+    labels = np.zeros((17, 13), dtype=np.uint32)
+    flat = rng.choice(labels.size, size=9, replace=False)
+    labels.ravel()[flat] = np.arange(1, 10)
+    lbl, feat = edt.expand_labels(
+        labels, black_border=True, return_features=True)
+    nz = np.asarray(lbl).ravel() != 0
+    assert np.array_equal(
+        labels.ravel()[np.asarray(feat).ravel()[nz]],
+        np.asarray(lbl).ravel()[nz],
+    )
+
+    # 1D: features always reference real seeds, labeled or not.
+    line = np.zeros(21, dtype=np.uint32)
+    line[4] = 2; line[16] = 7
+    _, feat1d = edt.expand_labels(
+        line, black_border=True, return_features=True)
+    assert np.all(line[np.asarray(feat1d)] != 0)

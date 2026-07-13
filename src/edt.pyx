@@ -734,7 +734,11 @@ def expand_labels(data, anisotropy=None, black_border=False, int parallel=1, ret
     labels : ndarray, dtype=uint32
         Expanded labels, same shape as input.
     features : ndarray, optional
-        If return_features=True, the nearest-seed linear indices.
+        If return_features=True, the nearest-seed linear indices. With
+        black_border=True, feature indices are meaningful only for voxels
+        whose output label is nonzero (they then reference a seed carrying
+        exactly that label); background voxels' features may reference
+        non-seed positions.
     """
     cdef int nd
     cdef size_t total
