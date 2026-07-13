@@ -168,6 +168,8 @@ def _expand_normalize_anisotropy(anisotropy, nd):
   """Return anisotropy as a float tuple of length nd.
 
   None -> isotropic (1.0,)*nd; scalar -> replicated; sequence -> validated.
+  Each value must be positive and finite, with a finite float32 square
+  (the kernels compute squared distances in float32).
   """
   if anisotropy is None:
     return (1.0,) * nd
@@ -177,7 +179,32 @@ def _expand_normalize_anisotropy(anisotropy, nd):
     anis = (float(anisotropy),) * nd
   if len(anis) != nd:
     raise ValueError(f"anisotropy must have {nd} elements, got {len(anis)}")
+  for w in anis:
+    # Kernels square the anisotropy in float32: reject squares that
+    # overflow (> ~3.4e38, float32 max) or flush to subnormal/zero
+    # (< ~1.2e-38, float32 min normal), either of which degenerates
+    # the distance field.
+    if not (w > 0.0 and 1.2e-38 < w * w < 3.4e38):
+      raise ValueError(
+        f"anisotropy values must be positive with a finite, non-vanishing "
+        f"float32 square (roughly 1.1e-19 to 1.8e19); got {w}")
   return anis
+
+def _expand_check_labels(arr):
+  """Reject label values that cannot round-trip through uint32."""
+  kind = arr.dtype.kind
+  if kind == 'f':
+    raise ValueError(
+      "expand_labels requires an integer or boolean label array; "
+      "cast explicitly first (e.g. arr.astype(np.uint32)).")
+  if arr.size == 0 or kind not in 'iu':
+    return
+  if kind == 'i' and int(arr.min()) < 0:
+    raise ValueError(
+      "expand_labels requires non-negative labels (stored as uint32).")
+  if arr.dtype.itemsize == 8 and int(arr.max()) > 0xFFFFFFFF:
+    raise ValueError(
+      "label values exceed the uint32 range (labels are stored as uint32).")
 
 def _expand_resolve_parallel(parallel):
   """Cap parallel thread count to cpu_count; 0 or negative means use all CPUs."""
@@ -201,9 +228,11 @@ def expand_labels(data, anisotropy=None, black_border=False, int parallel=1, ret
   Parameters
   ----------
   data : ndarray
-    Input array; nonzero elements are seeds whose values are the labels.
+    Integer or boolean array; nonzero elements are seeds whose values are
+    the labels. Values must be non-negative and fit in uint32.
   anisotropy : float or sequence of float, optional
-    Per-axis voxel size (default 1.0 for all axes).
+    Per-axis voxel size (default 1.0 for all axes); must be positive
+    and finite.
   black_border : bool, optional
     Treat image edges as background (default False).
   parallel : int, optional
@@ -236,6 +265,7 @@ def expand_labels(data, anisotropy=None, black_border=False, int parallel=1, ret
 
   arr = np.asarray(data)
   _expand_check_dims(arr.ndim)
+  _expand_check_labels(arr)
   if arr.dtype == np.int32:
     # Same width -- reinterpret without copy; label values are non-negative so
     # bit patterns are identical to the uint32 representation.
