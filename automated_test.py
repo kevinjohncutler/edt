@@ -1029,6 +1029,38 @@ def test_expand_labels_black_border_2d():
   # Without black_border the whole image takes the label.
   assert np.all(edt.expand_labels(labels) == 9)
 
+@pytest.mark.parametrize("parallel", (1, 4))
+def test_expand_labels_black_border_every_line_seeded(parallel):
+  # Regression: when every scanline contains a seed there are no label-0
+  # scanlines to propagate background, so the kernels themselves must zero
+  # voxels whose border distance beats their seed distance.
+  labels = np.zeros((15, 15), dtype=np.uint32)
+  labels[:, 7] = np.arange(1, 16)
+  out = edt.expand_labels(labels, black_border=True, parallel=parallel)
+
+  d_seed = ndimage.distance_transform_edt(labels == 0)
+  ii, jj = np.indices(labels.shape)
+  d_border = np.minimum.reduce(
+    [ii + 1, 15 - ii, jj + 1, 15 - jj]).astype(float)
+  assert np.all(out[d_border < d_seed] == 0)
+  assert np.all(out[d_seed < d_border] != 0)
+
+  # 3D, anisotropic
+  labels3 = np.zeros((9, 11, 13), dtype=np.uint32)
+  labels3[:, 5, 6] = np.arange(1, 10)
+  anis = (2.0, 1.0, 1.5)
+  out3 = edt.expand_labels(labels3, anisotropy=anis, black_border=True, parallel=parallel)
+  d_seed3 = ndimage.distance_transform_edt(labels3 == 0, sampling=anis)
+  kk, ll, mm = np.indices(labels3.shape)
+  d_border3 = np.minimum.reduce([
+    anis[0] * (kk + 1), anis[0] * (9 - kk),
+    anis[1] * (ll + 1), anis[1] * (11 - ll),
+    anis[2] * (mm + 1), anis[2] * (13 - mm),
+  ])
+  eps = 1e-5
+  assert np.all(out3[d_border3 < d_seed3 - eps] == 0)
+  assert np.all(out3[d_seed3 < d_border3 - eps] != 0)
+
 def test_expand_labels_clear_cache():
   labels = np.zeros((32, 32), dtype=np.uint32)
   labels[5, 5] = 1

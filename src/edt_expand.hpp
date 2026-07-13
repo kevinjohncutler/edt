@@ -240,8 +240,14 @@ inline void _expand_pass0(
                            (double)i > (double)(v[k] + v[k + 1]) * 0.5) ++k;
                     const float envelope = wsq * sq((int)i - v[k]);
                     const float border = wsq * std::fminf(sq((int)i + 1), sq((int)n - (int)i));
-                    dd[i] = std::fminf(border, envelope);
-                    ll[i] = lbl_save[v[k]];
+                    // Border wins (ties included) => background, matching the 1D path.
+                    if (border <= envelope) {
+                        dd[i] = border;
+                        ll[i] = 0;
+                    } else {
+                        dd[i] = envelope;
+                        ll[i] = lbl_save[v[k]];
+                    }
                 }
             } else {
                 for (size_t i = 0; i < n; ++i) {
@@ -312,8 +318,15 @@ inline void _expand_pass0_feat(
                            (double)i > (double)(v[k] + v[k + 1]) * 0.5) ++k;
                     const float envelope = wsq * sq((int)i - v[k]);
                     const float border = wsq * std::fminf(sq((int)i + 1), sq((int)n - (int)i));
-                    dd[i] = std::fminf(border, envelope);
-                    ll[i] = lbl_save[v[k]];
+                    // Border wins (ties included) => background, matching the 1D
+                    // path. The feature keeps pointing at the nearest seed.
+                    if (border <= envelope) {
+                        dd[i] = border;
+                        ll[i] = 0;
+                    } else {
+                        dd[i] = envelope;
+                        ll[i] = lbl_save[v[k]];
+                    }
                     ff[i] = feat_save[v[k]];
                 }
             } else {
@@ -399,8 +412,14 @@ inline void _expand_parabolic(
                     while (ranges[k + 1] < i) k++;
                     const float envelope = wsq * sq(i - v[k]) + ff[v[k]];
                     const float border = wsq * std::fminf(sq(i + 1), sq(nn - i));
-                    dd[i] = std::fminf(border, envelope);
-                    ll[i] = lbl_save[v[k]];
+                    // Border wins (ties included) => background, matching the 1D path.
+                    if (border <= envelope) {
+                        dd[i] = border;
+                        ll[i] = 0;
+                    } else {
+                        dd[i] = envelope;
+                        ll[i] = lbl_save[v[k]];
+                    }
                 }
             } else {
                 for (int i = 0; i < nn; i++) {
@@ -480,8 +499,15 @@ inline void _expand_parabolic_feat(
                     while (ranges[k + 1] < i) k++;
                     const float envelope = wsq * sq(i - v[k]) + ff[v[k]];
                     const float border = wsq * std::fminf(sq(i + 1), sq(nn - i));
-                    dd[i] = std::fminf(border, envelope);
-                    ll[i] = lbl_save[v[k]];
+                    // Border wins (ties included) => background, matching the 1D
+                    // path. The feature keeps pointing at the nearest seed.
+                    if (border <= envelope) {
+                        dd[i] = border;
+                        ll[i] = 0;
+                    } else {
+                        dd[i] = envelope;
+                        ll[i] = lbl_save[v[k]];
+                    }
                     ft[i] = feat_save[v[k]];
                 }
             } else {
