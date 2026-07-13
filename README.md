@@ -67,6 +67,15 @@ dt = edt.edt(
 # signed distance function (0 is considered background)
 sdf = edt.sdf(...) # same arguments as edt
 
+# Expand nonzero labels into the zero (background) region by
+# nearest-neighbor in the Euclidean metric (like skimage's
+# expand_labels, but multithreaded and without a distance cap).
+# Supports anisotropy and arrays of up to 32 dimensions.
+expanded = edt.expand_labels(labels, anisotropy=(6, 6, 30), parallel=4)
+# Optionally also get the feature transform: the linear index of the
+# nearest seed for every voxel.
+expanded, features = edt.expand_labels(labels, return_features=True)
+
 # You can extract individual components of the distance transform
 # in sequence rapidly using this technique. A random image may be slow
 # as this uses "runs" of voxels to address only parts of the image at a time.

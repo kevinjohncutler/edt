@@ -13,6 +13,7 @@ Key methods:
   edt, edtsq
   edt1d,   edt2d,   edt3d,
   edt1dsq, edt2dsq, edt3dsq
+  expand_labels
 
 License: GNU 3.0
 
@@ -112,10 +113,202 @@ cdef extern from "edt_voxel_graph.hpp" namespace "pyedt":
     int64_t voxels
   ) except +
 
+cdef extern from "edt_expand.hpp" namespace "nd":
+  # Release per-thread expand_labels workspace buffers (calling thread only)
+  cdef void _nd_clear_expand_cache "nd::clear_expand_cache"() nogil
+
+  # Fused expand_labels (orchestration in C++)
+  cdef void expand_labels_fused[T](
+    const T* data,
+    uint32_t* labels_out,
+    const size_t* shape,
+    const float* anisotropy,
+    size_t dims,
+    native_bool black_border,
+    int parallel
+  ) nogil
+
+  cdef void expand_labels_features_fused[T, INDEX](
+    const T* data,
+    uint32_t* labels_out,
+    INDEX* features_out,
+    const size_t* shape,
+    const float* anisotropy,
+    size_t dims,
+    native_bool black_border,
+    int parallel
+  ) nogil
+
 def nvl(val, default_val):
   if val is None:
     return default_val
   return val
+
+def _expand_check_dims(nd):
+  if nd == 0:
+    raise ValueError("expand_labels requires at least 1 dimension (got a 0-dimensional scalar).")
+  if nd > 32:
+    raise ValueError(f"expand_labels supports at most 32 dimensions, got {nd}.")
+
+def _expand_prepare_array(arr, dtype):
+  """Return (contiguous_array, is_fortran).
+
+  Preserves F-contiguous layout to avoid an unnecessary copy.
+  Checks C-contiguous first so arrays that satisfy both (e.g. 1D or
+  size-1 dimensions) take the cheaper C path.
+  """
+  if arr.flags.c_contiguous:
+    return np.ascontiguousarray(arr, dtype=dtype), False
+  if arr.flags.f_contiguous:
+    return np.asfortranarray(arr, dtype=dtype), True
+  # Non-contiguous: force C-order copy
+  return np.ascontiguousarray(arr, dtype=dtype), False
+
+def _expand_normalize_anisotropy(anisotropy, nd):
+  """Return anisotropy as a float tuple of length nd.
+
+  None -> isotropic (1.0,)*nd; scalar -> replicated; sequence -> validated.
+  """
+  if anisotropy is None:
+    return (1.0,) * nd
+  if hasattr(anisotropy, '__len__'):
+    anis = tuple(float(a) for a in anisotropy)
+  else:
+    anis = (float(anisotropy),) * nd
+  if len(anis) != nd:
+    raise ValueError(f"anisotropy must have {nd} elements, got {len(anis)}")
+  return anis
+
+def _expand_resolve_parallel(parallel):
+  """Cap parallel thread count to cpu_count; 0 or negative means use all CPUs."""
+  if parallel <= 0:
+    return multiprocessing.cpu_count()
+  return max(1, min(parallel, multiprocessing.cpu_count()))
+
+def clear_expand_cache():
+  """Release the calling thread's expand_labels workspace buffers.
+
+  ``expand_labels`` keeps a thread-local cache of intermediate buffers
+  so repeated calls avoid reallocation. The cache is freed automatically
+  when the thread exits; call this to return the memory earlier.
+  """
+  _nd_clear_expand_cache()
+
+@cython.binding(True)
+def expand_labels(data, anisotropy=None, black_border=False, int parallel=1, return_features=False):
+  """Expand nonzero labels to zeros by nearest-neighbor in Euclidean metric (ND).
+
+  Parameters
+  ----------
+  data : ndarray
+    Input array; nonzero elements are seeds whose values are the labels.
+  anisotropy : float or sequence of float, optional
+    Per-axis voxel size (default 1.0 for all axes).
+  black_border : bool, optional
+    Treat image edges as background (default False).
+  parallel : int, optional
+    Number of threads; if <= 0, uses cpu_count().
+  return_features : bool, optional
+    If True, also return the feature (nearest-seed linear index) array.
+
+  Returns
+  -------
+  labels : ndarray, dtype=uint32
+    Expanded labels, same shape as input.
+  features : ndarray, optional
+    If return_features=True, the nearest-seed linear indices.
+  """
+  cdef int nd
+  cdef size_t total
+  cdef size_t* cshape
+  cdef float* canis
+  cdef const uint32_t* data_p
+  cdef uint32_t* lout_p
+  cdef uint32_t* feat_u32_p
+  cdef size_t* feat_sz_p
+  cdef bint use_u32_feat
+  cdef bint is_fortran
+  cdef native_bool bb
+  cdef np.ndarray[np.uint32_t, ndim=1] labels_out
+  cdef np.ndarray[np.uint32_t, ndim=1] feat_u32
+  cdef np.ndarray feat_sz
+  cdef int i
+
+  arr = np.asarray(data)
+  _expand_check_dims(arr.ndim)
+  if arr.dtype == np.int32:
+    # Same width -- reinterpret without copy; label values are non-negative so
+    # bit patterns are identical to the uint32 representation.
+    arr, is_fortran = _expand_prepare_array(arr, np.int32)
+    arr = arr.view(np.uint32)
+  else:
+    arr, is_fortran = _expand_prepare_array(arr, np.uint32)
+  nd = arr.ndim
+
+  anis = _expand_normalize_anisotropy(anisotropy, nd)
+
+  # For F-contiguous arrays, reverse shape and anisotropy so C++ sees a
+  # C-order array of reversed shape -- same memory, no copy.
+  cpp_shape = arr.shape[::-1] if is_fortran else arr.shape
+  cpp_anis  = anis[::-1] if is_fortran else anis
+
+  parallel = _expand_resolve_parallel(parallel)
+
+  bb = black_border
+
+  cshape_arr = np.empty(nd, dtype=np.uintp)
+  canis_arr = np.empty(nd, dtype=np.float32)
+  cshape = <size_t*> np.PyArray_DATA(cshape_arr)
+  canis = <float*> np.PyArray_DATA(canis_arr)
+
+  total = 1
+  for i in range(nd):
+    cshape[i] = <size_t>cpp_shape[i]
+    canis[i] = <float>cpp_anis[i]
+    total *= cshape[i]
+
+  labels_out = np.empty((total,), dtype=np.uint32)
+  lout_p = <uint32_t*> np.PyArray_DATA(labels_out)
+  data_p = <const uint32_t*> np.PyArray_DATA(arr)
+
+  if return_features:
+    use_u32_feat = (total < (<size_t>1 << 32))
+    if use_u32_feat:
+      feat_u32 = np.empty((total,), dtype=np.uint32)
+      feat_u32_p = <uint32_t*> np.PyArray_DATA(feat_u32)
+      with nogil:
+        expand_labels_features_fused[uint32_t, uint32_t](
+          data_p, lout_p, feat_u32_p,
+          cshape, canis, <size_t>nd, bb, parallel)
+    else:
+      feat_sz = np.empty((total,), dtype=np.uintp)
+      feat_sz_p = <size_t*> np.PyArray_DATA(feat_sz)
+      with nogil:
+        expand_labels_features_fused[uint32_t, size_t](
+          data_p, lout_p, feat_sz_p,
+          cshape, canis, <size_t>nd, bb, parallel)
+  else:
+    with nogil:
+      expand_labels_fused[uint32_t](
+        data_p, lout_p, cshape, canis, <size_t>nd, bb, parallel)
+
+  if return_features:
+    if is_fortran:
+      # C++ returned flat buffer offsets in cpp_shape (reversed) space.
+      # Convert to C-order linear indices in the original arr.shape so the
+      # caller gets consistent indices regardless of input memory order.
+      if use_u32_feat:
+        feat_raw = feat_u32
+      else:
+        feat_raw = feat_sz
+      coords = np.unravel_index(feat_raw.reshape(cpp_shape), cpp_shape)
+      feat_dtype = np.uint32 if use_u32_feat else np.uintp
+      feat_conv = np.ravel_multi_index(coords[::-1], tuple(arr.shape)).astype(feat_dtype)
+      return labels_out.reshape(cpp_shape).T, feat_conv.T
+    if use_u32_feat:
+      return labels_out.reshape(arr.shape), feat_u32.reshape(arr.shape)
+    return labels_out.reshape(arr.shape), feat_sz.reshape(arr.shape)
+  return labels_out.reshape(cpp_shape).T if is_fortran else labels_out.reshape(arr.shape)
 
 @cython.binding(True)
 def sdf(

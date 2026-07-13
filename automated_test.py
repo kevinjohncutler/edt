@@ -903,3 +903,176 @@ def test_binary_field():
   assert np.isfinite(dt).all(), "edt returned all-inf"
 
 
+
+# --- expand_labels ---------------------------------------------------------
+
+def _nearest_seed_distance(shape, feats, anisotropy):
+  """Distance from each voxel to its assigned seed (C-order linear indices)."""
+  anis = np.asarray(anisotropy, dtype=np.float64)
+  coords = np.indices(shape, dtype=np.float64).reshape(len(shape), -1).T
+  seed_coords = np.array(
+    np.unravel_index(np.asarray(feats).ravel(), shape)
+  ).T.astype(np.float64)
+  diffs = (coords - seed_coords) * anis[None, :]
+  return np.sqrt(np.sum(diffs * diffs, axis=1)).reshape(shape)
+
+def test_expand_labels_simple_1d():
+  labels = np.array([0, 1, 0, 0, 0, 0, 0, 2, 0], dtype=np.uint32)
+  out = edt.expand_labels(labels)
+  # Index 4 is exactly equidistant to both seeds; ties go to the later seed.
+  expected = np.array([1, 1, 1, 1, 2, 2, 2, 2, 2], dtype=np.uint32)
+  assert np.array_equal(out, expected)
+
+@pytest.mark.parametrize("dims", (1, 2, 3, 4))
+def test_expand_labels_single_seed_fills(dims):
+  shape = (7,) * dims
+  labels = np.zeros(shape, dtype=np.uint32)
+  labels[(2,) * dims] = 42
+  out = edt.expand_labels(labels)
+  assert out.shape == shape
+  assert np.all(out == 42)
+
+@pytest.mark.parametrize("shape,anisotropy", [
+  ((37, 29), (1.0, 1.0)),
+  ((37, 29), (2.0, 0.5)),
+  ((13, 17, 11), (1.0, 1.0, 1.0)),
+  ((13, 17, 11), (1.0, 1.5, 2.0)),
+])
+@pytest.mark.parametrize("parallel", (1, 4))
+def test_expand_labels_matches_scipy(shape, anisotropy, parallel):
+  rng = np.random.default_rng(sum(shape))
+  labels = np.zeros(shape, dtype=np.uint32)
+  n_seeds = 20
+  flat = rng.choice(labels.size, size=n_seeds, replace=False)
+  labels.ravel()[flat] = np.arange(1, n_seeds + 1)
+
+  out, feats = edt.expand_labels(
+    labels, anisotropy=anisotropy, parallel=parallel, return_features=True
+  )
+
+  # Every voxel takes the label of the seed its feature points at.
+  assert np.array_equal(out, labels.ravel()[np.asarray(feats).ravel()].reshape(shape))
+  # Seeds keep their own labels.
+  assert np.array_equal(out.ravel()[flat], labels.ravel()[flat])
+
+  # Distance to the assigned seed equals scipy's optimal nearest-seed
+  # distance (label identity can differ on exact ties, distance cannot).
+  ref_dist = ndimage.distance_transform_edt(labels == 0, sampling=anisotropy)
+  got_dist = _nearest_seed_distance(shape, feats, anisotropy)
+  assert np.allclose(got_dist, ref_dist, rtol=1e-5, atol=1e-5)
+
+def test_expand_labels_fortran_order():
+  # Tie-free seed placement: C- and F-order processing must agree exactly.
+  labels = np.zeros((15, 20, 25), dtype=np.uint32)
+  labels[2, 3, 4] = 1
+  labels[10, 15, 20] = 2
+  labels[7, 10, 12] = 3
+
+  out_c = edt.expand_labels(labels)
+  out_f = edt.expand_labels(np.asfortranarray(labels))
+  np.testing.assert_array_equal(out_c, out_f)
+  assert out_f.flags.f_contiguous
+
+  out_c, feat_c = edt.expand_labels(labels, return_features=True)
+  out_f, feat_f = edt.expand_labels(np.asfortranarray(labels), return_features=True)
+  np.testing.assert_array_equal(out_c, out_f)
+  # Feature indices are C-order linear indices regardless of input layout.
+  np.testing.assert_array_equal(feat_c, feat_f)
+
+def test_expand_labels_fortran_order_random_distance_parity():
+  # Random seeds create exact-distance ties whose winner depends on axis
+  # processing order, so compare achieved seed distances rather than labels.
+  rng = np.random.default_rng(0)
+  labels = np.zeros((19, 23, 9), dtype=np.uint32)
+  flat = rng.choice(labels.size, size=15, replace=False)
+  labels.ravel()[flat] = np.arange(1, 16)
+  anis = (1.0, 1.0, 1.0)
+
+  _, feat_c = edt.expand_labels(labels, return_features=True)
+  _, feat_f = edt.expand_labels(np.asfortranarray(labels), return_features=True)
+  d_c = _nearest_seed_distance(labels.shape, feat_c, anis)
+  d_f = _nearest_seed_distance(labels.shape, np.ascontiguousarray(feat_f), anis)
+  assert np.allclose(d_c, d_f, rtol=1e-5, atol=1e-5)
+
+def test_expand_labels_all_zero():
+  labels = np.zeros((11, 13), dtype=np.uint32)
+  out = edt.expand_labels(labels)
+  assert np.all(out == 0)
+
+@pytest.mark.parametrize("dtype", [bool, np.uint8, np.uint16, np.int32, np.uint32])
+def test_expand_labels_input_dtypes(dtype):
+  labels = np.zeros((16, 16), dtype=dtype)
+  labels[3, 4] = 1
+  labels[12, 11] = 1 if dtype == bool else 3
+  ref = edt.expand_labels(labels.astype(np.uint32))
+  out = edt.expand_labels(labels)
+  assert out.dtype == np.uint32
+  assert np.array_equal(out, ref)
+
+def test_expand_labels_black_border_1d():
+  # black_border: a voxel at least as close to the image border as to any
+  # seed stays background. border_dist = min(i+1, n-i).
+  labels = np.array([0, 0, 0, 0, 5, 0, 0, 0, 0], dtype=np.uint32)
+  out = edt.expand_labels(labels, black_border=True)
+  n = labels.size
+  expected = np.array([
+    5 if min(i + 1, n - i) > abs(i - 4) else 0 for i in range(n)
+  ], dtype=np.uint32)
+  assert np.array_equal(out, expected)
+
+def test_expand_labels_black_border_2d():
+  labels = np.zeros((15, 15), dtype=np.uint32)
+  labels[7, 7] = 9
+  out = edt.expand_labels(labels, black_border=True)
+  assert out[7, 7] == 9
+  assert out[0, 0] == 0 and out[0, 14] == 0 and out[14, 0] == 0 and out[14, 14] == 0
+  # Without black_border the whole image takes the label.
+  assert np.all(edt.expand_labels(labels) == 9)
+
+def test_expand_labels_clear_cache():
+  labels = np.zeros((32, 32), dtype=np.uint32)
+  labels[5, 5] = 1
+  ref = edt.expand_labels(labels)
+  edt.clear_expand_cache()
+  out = edt.expand_labels(labels)
+  assert np.array_equal(out, ref)
+
+def test_expand_labels_concurrent_threads():
+  # expand_labels releases the GIL, so multiple Python threads may run it
+  # simultaneously; guard that concurrent parallel calls stay correct and
+  # crash-free. A segfault would kill the pytest process, so the stress runs
+  # in a subprocess and we assert a clean exit.
+  import subprocess, sys, textwrap
+  stress = textwrap.dedent("""
+    import threading
+    import numpy as np
+    import edt
+
+    def make(seed, n=256, k=100):
+      rng = np.random.default_rng(seed)
+      a = np.zeros((n, n), np.uint32)
+      ys = rng.integers(0, n, k); xs = rng.integers(0, n, k)
+      for i, (y, x) in enumerate(zip(ys, xs), 1):
+        a[max(0, y - 4):y + 4, max(0, x - 4):x + 4] = i
+      return a
+
+    THREADS, REPS, PAR = 4, 4, 4
+    segs = [make(t) for t in range(THREADS)]
+    refs = [edt.expand_labels(s, parallel=1) for s in segs]
+    errs = []
+
+    def work(seg, ref):
+      try:
+        for _ in range(REPS):
+          lbl = edt.expand_labels(seg, parallel=PAR)
+          assert np.array_equal(lbl, ref)
+      except BaseException as e:
+        errs.append(repr(e))
+
+    ts = [threading.Thread(target=work, args=(s, r)) for s, r in zip(segs, refs)]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    raise SystemExit(1 if errs else 0)
+  """)
+  result = subprocess.run([sys.executable, "-c", stress], timeout=300)
+  assert result.returncode == 0
