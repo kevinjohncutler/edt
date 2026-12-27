@@ -32,8 +32,7 @@ if sys.platform == 'win32':
 else:
   extra_compile_args_nd += [
     '-std=c++17',
-    '-O3', '-ffast-math', '-fno-finite-math-only', '-fno-unsafe-math-optimizations',
-    '-fno-math-errno', '-fno-trapping-math',
+    '-O3', '-fno-math-errno', '-fno-trapping-math',
     '-flto', '-DNDEBUG', '-pthread'
   ]
   if is_x86 and use_native:
@@ -41,7 +40,7 @@ else:
 
   # Match upstream legacy flags to minimize divergence.
   extra_compile_args_legacy += [
-    '-std=c++17', '-O3', '-ffast-math', '-pthread'
+    '-std=c++17', '-O3', '-pthread'
   ]
 
 if sys.platform == 'darwin':
