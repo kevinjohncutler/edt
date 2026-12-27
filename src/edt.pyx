@@ -98,7 +98,8 @@ def _resolve_label_dtype(arr):
     """Map a label array's dtype to the uint dtype used internally.
 
     bool -> uint8; signed/float -> same-width uint; already-uint -> unchanged.
-    Returned dtype is always one of uint8/uint16/uint32/uint64.
+    Returned dtype is always one of uint8/uint16/uint32/uint64. Types with no
+    unsigned integer of the same width (e.g. longdouble) raise TypeError.
     """
     dtype = arr.dtype
     if dtype == np.bool_:
@@ -106,7 +107,20 @@ def _resolve_label_dtype(arr):
     if dtype in (np.uint8, np.uint16, np.uint32, np.uint64):
         return dtype
     unsigned_map = {1: np.uint8, 2: np.uint16, 4: np.uint32, 8: np.uint64}
-    return unsigned_map.get(dtype.itemsize, np.uint32)
+    if dtype.kind not in 'iuf' or dtype.itemsize not in unsigned_map:
+        raise TypeError(f"unsupported label dtype: {dtype}")
+    return unsigned_map[dtype.itemsize]
+
+
+def _positive_zeros(labels):
+    """Turn -0.0 into 0.0 so that float labels can be compared by their bits.
+
+    -0.0 equals 0.0 but has its sign bit set, so it would read as foreground.
+    Other dtypes, and float arrays without -0.0, are returned without a copy.
+    """
+    if labels.dtype.kind == 'f' and np.any(np.signbit(labels) & (labels == 0)):
+        return labels + labels.dtype.type(0)
+    return labels
 
 
 def _normalize_anisotropy(anisotropy, nd):
@@ -318,10 +332,11 @@ def edtsq(labels=None, anisotropy=None, black_border=False, parallel=0, voxel_gr
 
     # Preserve input dtype where possible to avoid copies.
     # For signed/float types, use .view() to reinterpret as same-width
-    # unsigned — zero-copy, and equality semantics are identical.
+    # unsigned (zero-copy). Equal labels have equal bits once -0.0 is gone.
     labels = np.asarray(labels)
     _check_dims(labels.ndim)
     dtype = _resolve_label_dtype(labels)
+    labels = _positive_zeros(labels)
     labels, is_fortran = _prepare_array(labels, labels.dtype)
     if labels.dtype != dtype:
         labels = labels.view(dtype)
@@ -530,10 +545,11 @@ def build_graph(labels, parallel=0):
     """
     # Preserve input dtype where possible to avoid copies.
     # For signed/float types, use .view() to reinterpret as same-width
-    # unsigned — zero-copy, and equality semantics are identical.
+    # unsigned (zero-copy). Equal labels have equal bits once -0.0 is gone.
     labels = np.asarray(labels)
     _check_dims(labels.ndim)
     dtype = _resolve_label_dtype(labels)
+    labels = _positive_zeros(labels)
     labels = np.ascontiguousarray(labels)
     if labels.dtype != dtype:
         labels = labels.view(dtype)
