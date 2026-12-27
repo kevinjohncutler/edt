@@ -48,19 +48,41 @@ def test_feature_transform_matches_bruteforce_2d():
     np.testing.assert_array_equal(arr.ravel()[feats], arr.ravel()[expected])
 
 
-def test_feature_transform_return_distances_matches_edtsq_nd():
+def test_feature_transform_return_distances_matches_bruteforce_nd():
     shape = (6, 6, 4)
     arr = np.zeros(shape, dtype=np.uint32)
     arr[1, 1, 1] = 5
     arr[4, 2, 3] = 7
     anis = (1.0, 1.5, 2.0)
 
-    feats, dist = edt.feature_transform(
-        arr, anisotropy=anis, parallel=1, return_distances=True
-    )
-    ref = edt.edtsq((arr != 0).astype(np.uint8), anisotropy=anis, parallel=1)
-    np.testing.assert_allclose(dist, ref, rtol=1e-6, atol=1e-6)
-    assert feats.shape == arr.shape
+    coords = np.indices(shape).reshape(3, -1).T * np.array(anis)
+    seeds = np.argwhere(arr) * np.array(anis)
+    expected = np.sqrt(((coords[:, None] - seeds[None]) ** 2).sum(-1).min(1))
+
+    for black_border in (False, True):
+        feats, dist = edt.feature_transform(
+            arr, anisotropy=anis, black_border=black_border, parallel=1,
+            return_distances=True,
+        )
+        np.testing.assert_allclose(dist, expected.reshape(shape), rtol=1e-6)
+        assert feats.shape == arr.shape
+        assert dist.dtype == np.float32
+
+
+def test_feature_transform_return_distances_agrees_with_features():
+    rng = np.random.default_rng(0)
+    for shape in [(50,), (30, 41), (9, 12, 14)]:
+        arr = (rng.random(shape) < 0.03).astype(np.uint32)
+        arr.flat[0] = 1
+        feats, dist = edt.feature_transform(arr, return_distances=True)
+        where = np.stack(np.unravel_index(feats, shape))
+        expected = np.sqrt(((np.indices(shape) - where) ** 2).sum(0))
+        np.testing.assert_allclose(dist, expected, rtol=1e-6)
+
+
+def test_feature_transform_return_distances_without_seeds():
+    _, dist = edt.feature_transform(np.zeros((4, 5), np.uint32), return_distances=True)
+    assert np.isinf(dist).all()
 
 
 def test_expand_labels_return_features_consistent_with_feature_transform():

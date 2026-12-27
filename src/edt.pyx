@@ -948,14 +948,16 @@ def feature_transform(data, anisotropy=None, black_border=False, int parallel=1,
     parallel : int, optional
         Number of threads; if <= 0, uses cpu_count().
     return_distances : bool, optional
-        If True, also return the EDT of the seed mask.
+        If True, also return the distance to the nearest seed.
 
     Returns
     -------
     feat : ndarray
         Linear index of nearest seed for each voxel (uint32 or uint64).
     dist : ndarray of float32, optional
-        Euclidean distance to nearest seed, if return_distances=True.
+        Euclidean distance to nearest seed, if return_distances=True: 0 at
+        seeds, infinite if there are none. Image edges are not seeds, so
+        black_border does not affect it.
     """
     arr = np.asarray(data)
     if arr.size == 0:
@@ -971,6 +973,7 @@ def feature_transform(data, anisotropy=None, black_border=False, int parallel=1,
     labels, feats = expand_labels(arr, anisotropy=anis, black_border=black_border, parallel=parallel, return_features=True)
 
     if return_distances:
-        dist = edt(arr != 0, anis, black_border, parallel)
+        # Seeds are the background here, so each voxel measures to the nearest one.
+        dist = edt(arr == 0, anis, False, parallel)
         return feats, dist
     return feats
