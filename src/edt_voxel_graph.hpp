@@ -8,16 +8,17 @@
  * https://github.com/seung-lab/connected-components-3d/blob/master/cc3d_graphs.hpp
  * because that is the function that will produce it.
  *
- * There are many ways to define fractional voxels. Here we use
- * a definition consistent with the ordinary edt in that we 
- * concentrate the volume of the voxel into a point. In the
- * ordinary EDT, each voxel's mass is located in the center
- * of a voxel. When the voxel graph prevents motion along 
- * a particular direction, we consider the edge between those
- * two voxels to contain a point of background. This means
- * that along the x axis, the unobstructed distance from a 
- * background voxel to a foreground voxel is 1, but from 
- * an obstructed edge to a voxel is 1/2.
+ * There are many ways to define fractional voxels. In the ordinary
+ * EDT, each voxel's mass is located in the center of a voxel, so
+ * the distance to a neighboring voxel is 1. When the voxel graph
+ * prevents motion along a particular direction, there are two options:
+ *
+ *   wall_distance = 1: the voxel on the other side counts as
+ *     background. The result is the same as if the two sides had
+ *     different labels.
+ *   wall_distance = 0.5: the edge between those two voxels contains
+ *     a point of background. This suits voxels that represent an area,
+ *     e.g. an image of a cell that touches itself.
  *
  * The edt represents the foreground labels as 6-connected,
  * and so we only concern outselves with the XYZ axes and not
@@ -56,63 +57,19 @@ float* _edt2dsq_voxel_graph(
     T* labels, GRAPH_TYPE* graph,
     const int64_t sx, const int64_t sy,
     const float wx, const float wy, 
-    const bool black_border=false,  float* workspace=NULL
+    const bool black_border=false, float* workspace=NULL,
+  const int parallel=1, const float wall_distance=1.0f
   ) {
-
-  const int64_t voxels = sx * sy;
-  const int64_t sx2 = 2 * sx;
-
-  uint8_t* double_labels = new uint8_t[voxels * 4]();
-
-  int64_t loc = 0;
-  int64_t loc2 = 0;
-
-  for (int64_t y = 0; y < sy; y++) {
-    for (int64_t x = 0; x < sx; x++) {
-      loc = x + sx * y;
-      loc2 = 2 * x + 4 * sx * y;
-
-      uint8_t foreground = labels[loc] > 0;
-
-      double_labels[loc2] = foreground;
-      double_labels[loc2 + 1] = foreground && (graph[loc] & 0b00000001);
-      double_labels[loc2 + sx2] = foreground && (graph[loc] & 0b00000100);
-      double_labels[loc2 + sx2 + 1] = foreground;
-    }
-    if (black_border) {
-      double_labels[loc2 + 1] = 0;
-      double_labels[loc2 + sx2 + 1] = 0;
-    }
-  }
-  if (black_border) {
-    for (int64_t x = 0; x < sx2; x++) {
-      double_labels[4 * voxels - x - 1] = 0;
-    }
-  }
-
-  float* transform2 = _edt2dsq<uint8_t>(
-    double_labels, 
-    sx*2, sy*2,
-    wx / 2, wy / 2,
-    black_border, /*parallel=*/1
-  );
-
-  delete[] double_labels;
-
   if (workspace == NULL) {
-    workspace = new float[voxels]();
+    workspace = new float[sx * sy]();
   }
 
-  for (int64_t y = 0; y < sy; y++) {
-    for (int64_t x = 0; x < sx; x++) {
-      loc = x + sx * y;
-      loc2 = 2 * x + 4 * sx * y;
-
-      workspace[loc] = transform2[loc2];
-    }
-  }
-  delete[] transform2;
-
+  const int64_t shape[2] = { sy, sx };
+  const float anisotropy[2] = { wy, wx };
+  nd::edtsq_graph(
+    labels, graph, workspace,
+    shape, anisotropy, /*dims=*/2, black_border, parallel, wall_distance
+  );
   return workspace;
 }
 
@@ -121,95 +78,19 @@ float* _edt3dsq_voxel_graph(
   T* labels, GRAPH_TYPE* graph,
   const int64_t sx, const int64_t sy, const int64_t sz, 
   const float wx, const float wy, const float wz,
-  const bool black_border=false,  float* workspace=NULL
+  const bool black_border=false, float* workspace=NULL,
+  const int parallel=1, const float wall_distance=1.0f
 ) {
-
-  const int64_t sxy = sx * sy;
-  const int64_t voxels = sx * sy * sz;
-  const int64_t sx2 = 2 * sx;
-  const int64_t sxy2 = 4 * sxy;
-
-  uint8_t* double_labels = new uint8_t[voxels * 8]();
-
-  int64_t loc = 0;
-  int64_t loc2 = 0;
-
-  int64_t x, y, z;
-
-  for (z = 0; z < sz; z++) {
-    for (y = 0; y < sy; y++) {
-      for (x = 0; x < sx; x++) {
-        loc = x + sx * y + sxy * z;
-        loc2 = 2 * x + 4 * sx * y + 8 * sxy * z;
-
-        uint8_t foreground = labels[loc] > 0;
-
-        double_labels[loc2] = foreground;
-        double_labels[loc2 + 1] = foreground && (graph[loc] & 0b00000001);
-        double_labels[loc2 + sx2] = foreground && (graph[loc] & 0b00000100);
-        double_labels[loc2 + sxy2] = foreground && (graph[loc] & 0b00010000);
-        double_labels[loc2 + sx2 + 1] = foreground;
-        double_labels[loc2 + sxy2 + 1] = foreground;
-        double_labels[loc2 + sx2 + sxy2] = foreground;
-        double_labels[loc2 + sx2 + sxy2 + 1] = foreground;
-      }
-      if (black_border) {
-        double_labels[loc2 + 1] = 0;
-        double_labels[loc2 + sx2 + 1] = 0;
-        double_labels[loc2 + 1 + sxy2] = 0;
-        double_labels[loc2 + sx2 + 1 + sxy2] = 0;
-      }
-    }
-    if (black_border) {
-      y = sy - 1;
-      for (x = 0; x < sx; x++) {
-        loc2 = 2 * x + 4 * sx * y + 8 * sxy * z;
-
-        double_labels[loc2 + sx2] = 0;
-        double_labels[loc2 + sx2 + 1] = 0;
-        double_labels[loc2 + sx2 + sxy2] = 0;
-        double_labels[loc2 + sx2 + sxy2 + 1] = 0;
-      }
-    }
-  }
-  if (black_border) {
-    z = sz - 1;
-    for (y = 0; y < sy; y++) {
-      for (x = 0; x < sx; x++) {
-        loc2 = 2 * x + 4 * sx * y + 8 * sxy * z;
-
-        double_labels[loc2 + sxy2] = 0;
-        double_labels[loc2 + sxy2 + 1] = 0;
-        double_labels[loc2 + sx2 + sxy2] = 0;
-        double_labels[loc2 + sx2 + sxy2 + 1] = 0;
-      }    
-    }
-  }
-
-  float* transform2 = _edt3dsq<uint8_t>(
-    double_labels, sx*2, sy*2, sz*2,
-    wx / 2, wy / 2, wz / 2,
-    black_border, /*parallel=*/1
-  );
-
-  delete[] double_labels;
-
   if (workspace == NULL) {
-    workspace = new float[voxels]();
+    workspace = new float[sx * sy * sz]();
   }
 
-  for (z = 0; z < sz; z++) {
-    for (y = 0; y < sy; y++) {
-      for (x = 0; x < sx; x++) {
-        loc = x + sx * y + sxy * z;
-        loc2 = 2 * x + 4 * sx * y + 8 * sxy * z;
-
-        workspace[loc] = transform2[loc2];
-      }
-    }
-  }
-  delete[] transform2;
-
+  const int64_t shape[3] = { sz, sy, sx };
+  const float anisotropy[3] = { wz, wy, wx };
+  nd::edtsq_graph(
+    labels, graph, workspace,
+    shape, anisotropy, /*dims=*/3, black_border, parallel, wall_distance
+  );
   return workspace;
 }
 
@@ -218,14 +99,15 @@ float* _edt3d_voxel_graph(
   T* labels, GRAPH_TYPE* graph,
   const int64_t sx, const int64_t sy, const int64_t sz, 
   const float wx, const float wy, const float wz,
-  const bool black_border=false, float* workspace=NULL
+  const bool black_border=false, float* workspace=NULL,
+  const int parallel=1, const float wall_distance=1.0f
 ) {
 
   float* transform = _edt3dsq_voxel_graph<T, GRAPH_TYPE>(
     labels, graph,
     sx, sy, sz,
     wx, wy, wz,
-    black_border, workspace
+    black_border, workspace, parallel, wall_distance
   );
 
   for (int64_t i = 0; i < sx * sy * sz; i++) {

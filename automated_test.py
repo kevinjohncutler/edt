@@ -758,6 +758,9 @@ def test_voxel_connectivity_graph_2d():
   assert np.all(dt == np.inf)
 
   dt = edt.edt(labels, voxel_graph=graph, black_border=True)
+  assert np.array_equal(dt, edt.edt(labels, black_border=True))
+
+  dt = edt.edt(labels, voxel_graph=graph, black_border=True, wall_distance=0.5)
   assert np.all(dt == np.array([
     [0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
     [0.5, 1.5, 1.5, 1.5, 1.5, 0.5],
@@ -774,19 +777,25 @@ def test_voxel_connectivity_graph_2d():
     [omni, omni, omni, omni, omni, omni],
   ], dtype=np.uint8, order="C")
   dt = edt.edt(labels, voxel_graph=graph, black_border=True)
-
-  ans = np.array([
-    [1,        1,        1,        1,        1,        1],
-    [1,        1.8027756,1.118034, 1.118034, 1.8027756,1],
-    [1,        1.5,      0.5,      0.5,      1.5,      1],
-    [1,        1.8027756,1.118034, 1.118034, 1.8027756,1],
-    [1,        1,        1,        1,        1,        1]
+  assert np.allclose(dt, [
+    [1, 1, 1,         1,         1, 1],
+    [1, 2, 1.4142135, 1.4142135, 2, 1],
+    [1, 2, 1,         1,         2, 1],
+    [1, 2, 1.4142135, 1.4142135, 2, 1],
+    [1, 1, 1,         1,         1, 1]
   ])
-  assert np.all(np.abs(dt - ans)) < 0.000002
 
-  graph = np.asfortranarray(graph)
-  dt = edt.edt(labels, voxel_graph=graph, black_border=True)
-  assert np.all(np.abs(dt - ans)) < 0.000002
+  dt = edt.edt(labels, voxel_graph=graph, black_border=True, wall_distance=0.5)
+  assert np.allclose(dt, [
+    [0.5, 0.5, 0.5,      0.5,      0.5, 0.5],
+    [0.5, 1.5, 1.118034, 1.118034, 1.5, 0.5],
+    [0.5, 1.5, 0.5,      0.5,      1.5, 0.5],
+    [0.5, 1.5, 1.118034, 1.118034, 1.5, 0.5],
+    [0.5, 0.5, 0.5,      0.5,      0.5, 0.5]
+  ])
+
+  with pytest.raises(ValueError):
+    edt.edt(labels, voxel_graph=graph, wall_distance=0.7)
 
 def test_small_anisotropy():
   d = np.array([
@@ -1059,3 +1068,125 @@ def test_feature_transform_empty():
   features, distances = edt.feature_transform(np.zeros((4, 5)), return_distances=True)
   assert np.all(features == 2**32 - 1) and np.all(np.isinf(distances))
   assert edt.feature_transform(np.zeros((0, 5))).shape == (0, 5)
+
+def edt_by_doubling(labels, graph, anisotropy, black_border):
+  """
+  Reference for wall_distance=0.5. On a grid of twice the resolution, voxels
+  lie on even positions and the walls between them on odd ones.
+  """
+  shape = np.array(labels.shape)
+  grid = np.ones(2 * shape + 1, dtype=bool)
+  grid[tuple(slice(1, None, 2) for _ in shape)] = labels != 0
+  for axis in range(labels.ndim):
+    bit = 1 << (2 * (labels.ndim - 1 - axis))
+    inner = tuple(slice(0, -1) if a == axis else slice(None) for a in range(labels.ndim))
+    walls = tuple(slice(2, -1, 2) if a == axis else slice(1, None, 2) for a in range(labels.ndim))
+    grid[walls] = (graph[inner] & bit) != 0
+    if black_border:
+      for end in (0, -1):
+        grid[tuple(end if a == axis else slice(None) for a in range(labels.ndim))] = False
+  if grid.all():
+    return np.full(labels.shape, np.inf)
+  dist = ndimage.distance_transform_edt(grid, sampling=np.asarray(anisotropy) / 2)
+  return dist[tuple(slice(1, None, 2) for _ in shape)]
+
+@pytest.mark.parametrize("black_border", (False, True))
+@pytest.mark.parametrize("wall_density", (0.0005, 0.05, 0.5))
+@pytest.mark.parametrize("shape", ((40, 70), (2, 30), (30, 2), (130, 90), (12, 25, 31), (40, 1, 9)))
+def test_voxel_graph_matches_doubled_grid(shape, wall_density, black_border):
+  rng = np.random.default_rng(shape[0])
+  for density in (0, 0.01):
+    labels = (rng.random(shape) >= density).astype(np.uint32) * 5
+    aniso = rng.choice([0.5, 1, 3], size=len(shape))
+    graph = np.full(shape, 0b111111, dtype=np.uint8)
+    for axis in range(len(shape)):
+      graph[rng.random(shape) < wall_density] &= 0b111111 ^ (1 << 2 * axis)
+    expected = edt_by_doubling(labels, graph, aniso, black_border)
+    for parallel in (1, 3):
+      res = edt.edt(
+        labels, aniso, black_border, parallel, voxel_graph=graph, wall_distance=0.5
+      )
+      assert np.allclose(res, expected, rtol=1e-5)
+
+def edt_by_brute_force(labels, graph, anisotropy, black_border):
+  """Reference for wall_distance=1: a wall counts as the voxel behind it."""
+  shape, dims = labels.shape, labels.ndim
+  where = np.indices(shape).reshape(dims, -1)
+  size = np.reshape(anisotropy, (dims, 1))
+  dist = np.full(labels.size, np.inf)
+  for q in np.argwhere(labels == 0):
+    dist = np.minimum(dist, np.sum(((where - q[:, None]) * size) ** 2, axis=0))
+  for axis in range(dims):
+    if black_border:
+      edge = np.minimum(where[axis] + 1, shape[axis] - where[axis])
+      dist = np.minimum(dist, (edge * size[axis]) ** 2)
+    forbidden = (graph & (1 << (2 * (dims - 1 - axis)))) == 0
+    for p in np.argwhere(forbidden):
+      if p[axis] + 1 < shape[axis]:
+        offset = where - p[:, None]
+        offset[axis] = np.where(offset[axis] <= 0, 1 - offset[axis], offset[axis])
+        dist = np.minimum(dist, np.sum((offset * size) ** 2, axis=0))
+  return np.sqrt(np.where(labels.ravel() != 0, dist, 0)).reshape(shape)
+
+@pytest.mark.parametrize("black_border", (False, True))
+@pytest.mark.parametrize("walls", (1, 3, 30, 400))
+@pytest.mark.parametrize("shape", ((30, 70), (2, 40), (40, 2), (9, 12, 11), (30, 1, 5), (3, 25, 9)))
+def test_voxel_graph_walls_are_like_labels(shape, walls, black_border):
+  rng = np.random.default_rng(walls)
+  dims = len(shape)
+  for density in (0, 0.01):
+    labels = (rng.random(shape) >= density).astype(np.uint32) * 5
+    aniso = rng.choice([0.5, 1, 3], size=dims)
+    graph = np.full(shape, 0b111111, dtype=np.uint8)
+    for _ in range(walls):
+      graph[tuple(rng.integers(0, shape))] &= 0b111111 ^ (1 << 2 * int(rng.integers(dims)))
+    expected = edt_by_brute_force(labels, graph, aniso, black_border)
+    for parallel in (1, 3):
+      res = edt.edt(labels, aniso, black_border, parallel, voxel_graph=graph)
+      assert np.allclose(res, expected, rtol=1e-5)
+
+@pytest.mark.parametrize("shape", ((60, 80), (20, 30, 25)))
+def test_voxel_graph_matches_labels(shape):
+  # splitting one label with walls must be the same as using two labels
+  labels = np.random.default_rng(1).integers(1, 4, size=[ -(-n // 8) for n in shape ])
+  for axis, n in enumerate(shape):
+    labels = np.repeat(labels, 8, axis=axis).take(range(n), axis=axis)
+  graph = np.full(shape, 0b111111, dtype=np.uint8)
+  for axis in range(len(shape)):
+    here = tuple(slice(-1) if a == axis else slice(None) for a in range(len(shape)))
+    differ = np.diff(labels, axis=axis) != 0
+    graph[here][differ] &= 0b111111 ^ (1 << (2 * (len(shape) - 1 - axis)))
+  for black_border in (False, True):
+    expected = edt.edt(labels, black_border=black_border)
+    res = edt.edt(np.ones(shape, dtype=np.uint8), voxel_graph=graph, black_border=black_border)
+    assert np.allclose(res, expected, rtol=1e-6)
+
+@pytest.mark.parametrize("wall_distance", (0.5, 1))
+def test_voxel_graph_symmetry(wall_distance):
+  # a wall must have the same effect whichever axis it is on
+  labels = np.ones((9, 9, 9), dtype=np.uint8)
+  results = []
+  for axis in range(3):
+    graph = np.full(labels.shape, 0b111111, dtype=np.uint8)
+    graph[4, 4, 4] ^= 1 << (2 * (2 - axis))
+    res = edt.edt(labels, voxel_graph=graph, wall_distance=wall_distance)
+    results.append(np.moveaxis(res, axis, 0))
+  # the two other axes are interchangeable
+  for res in results:
+    assert np.allclose(res, results[0]) or np.allclose(res, results[0].swapaxes(1, 2))
+    assert np.all(np.isfinite(res))
+
+def test_edt_random_labels():
+  rng = np.random.default_rng(9)
+  for shape in ((70, 90), (300, 5), (20, 33, 41)):
+    for num_labels in (1, 3):
+      labels = rng.integers(0, num_labels + 1, size=[ -(-n // 7) for n in shape ])
+      for axis, n in enumerate(shape):
+        labels = np.repeat(labels, 7, axis=axis).take(range(n), axis=axis)
+      aniso = rng.choice([0.5, 1, 3], size=len(shape))
+      expected = np.zeros(shape)
+      for label in range(1, num_labels + 1):
+        mask = labels == label
+        expected[mask] = ndimage.distance_transform_edt(mask, sampling=aniso)[mask]
+      for parallel in (1, 3):
+        assert np.allclose(edt.edt(labels, aniso, parallel=parallel), expected, rtol=1e-5)

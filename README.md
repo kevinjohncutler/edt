@@ -87,9 +87,9 @@ for label, image in edt.each(labels, dt, in_place=True):
 # with shapes that loop around to touch themselves. This works by
 # using a voxel connectivity graph represented as a image of bitfields
 # that describe the permissible directions of travel at each voxel.
-# Voxels with an impermissible direction are treated as eroded
-# by 0.5 in that direction instead of being 1 unit from black.
-# WARNING: This is an experimental feature and uses 8x+ memory.
+# The voxel on the other side of an impermissible direction counts as
+# black, as if it had a different label. With wall_distance=0.5,
+# voxels are treated as eroded by 0.5 in that direction instead.
 graph = np.zeros(labels.shape, dtype=np.uint8)
 graph |= 0b00111111 # all 6 directions permissible (-z +z -y +y -x +x)
 graph[122,334,312] &= 0b11111110 # +x isn't allowed at this location
@@ -99,6 +99,7 @@ dt = edt.edt(
   black_border=True,
   parallel=1, # number of threads, <= 0 sets to num cpu
   voxel_graph=graph,
+  wall_distance=1, # or 0.5
 ) 
 ```
 
@@ -111,7 +112,7 @@ reverse the order of the dimension and anisotropy arguments (sx,sy,sz -> sz,sy,s
 
 ### Compiling
 
-You only need `src/edt.hpp` and `src/threadpool.h` for most purposes.
+You only need `src/edt.hpp`, `src/edt_nd.hpp`, and `src/threadpool.h` for most purposes.
 
 ### C++ Examples
 

@@ -22,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include "threadpool.h"
+#include "edt_nd.hpp"
 
 // The pyedt namespace contains the primary implementation,
 // but users will probably want to use the edt namespace (bottom)
@@ -417,70 +418,18 @@ float* _edt3dsq(
   const int parallel = 1,
   float* workspace = NULL
 ) {
-
-  const int64_t sxy = sx * sy;
-  const int64_t voxels = sz * sxy;
-
   if (workspace == NULL) {
     workspace = new float[sx * sy * sz]();
   }
 
-  ThreadPool pool(parallel);
-
-  for (int64_t z = 0; z < sz; z++) {
-    pool.enqueue([labels, sy, z, sx, sxy, wx, workspace, black_border](){
-      for (int64_t y = 0; y < sy; y++) {
-        squared_edt_1d_multi_seg<T>(
-          (labels + sx * y + sxy * z), 
-          (workspace + sx * y + sxy * z), 
-          sx, 1, wx, black_border
-        ); 
-      }
-    });
-  }
-
-  pool.join();
-
-  if (!black_border) {
-    tofinite(workspace, voxels);
-  }
-
-  pool.start(parallel);
-
-  for (int64_t z = 0; z < sz; z++) {
-    pool.enqueue([labels, sxy, z, workspace, sx, sy, wy, black_border](){
-      for (int64_t x = 0; x < sx; x++) {
-        squared_edt_1d_parabolic_multi_seg<T>(
-          (labels + x + sxy * z),
-          (workspace + x + sxy * z), 
-          sy, sx, wy, black_border
-        );
-      }
-    });
-  }
-
-  pool.join();
-  pool.start(parallel);
-
-  for (int64_t y = 0; y < sy; y++) {
-    pool.enqueue([labels, sx, y, workspace, sz, sxy, wz, black_border](){
-      for (int64_t x = 0; x < sx; x++) {
-        squared_edt_1d_parabolic_multi_seg<T>(
-          (labels + x + sx * y), 
-          (workspace + x + sx * y), 
-          sz, sxy, wz, black_border
-        );
-      }
-    });
-  }
-
-  pool.join();
-
-  if (!black_border) {
-    toinfinite(workspace, voxels);
-  }
-
-  return workspace; 
+  // the contiguous axis comes last
+  const int64_t shape[3] = { sz, sy, sx };
+  const float anisotropy[3] = { wz, wy, wx };
+  nd::edtsq(
+    nd::LabelSource<T>{labels, 1}, workspace,
+    shape, anisotropy, /*dims=*/3, black_border, parallel
+  );
+  return workspace;
 }
 
 // skipping multi-seg logic results in a large speedup
@@ -492,87 +441,7 @@ float* _binary_edt3dsq(
   const bool black_border=false, const int parallel=1, 
   float* workspace=NULL
 ) {
-
-  const int64_t sxy = sx * sy;
-  const int64_t voxels = sz * sxy;
-
-  int64_t x,y,z;
-
-  if (workspace == NULL) {
-    workspace = new float[sx * sy * sz]();
-  }  
-
-  ThreadPool pool(parallel);
-  
-  for (z = 0; z < sz; z++) {
-    for (y = 0; y < sy; y++) { 
-      pool.enqueue([binaryimg, sx, y, sxy, z, workspace, wx, black_border](){
-        squared_edt_1d_multi_seg<T>(
-          (binaryimg + sx * y + sxy * z), 
-          (workspace + sx * y + sxy * z), 
-          sx, 1, wx, black_border
-        ); 
-      });
-    }
-  }
-
-  pool.join();
-
-  if (!black_border) {
-    tofinite(workspace, voxels);
-  }
-
-  pool.start(parallel);
-
-  int64_t offset;
-  for (z = 0; z < sz; z++) {
-    for (x = 0; x < sx; x++) {
-      offset = x + sxy * z;
-      for (y = 0; y < sy; y++) {
-        if (workspace[offset + sx*y]) {
-          break;
-        }
-      }
-
-      pool.enqueue([sx, sy, y, workspace, wy, black_border, offset](){
-        _squared_edt_1d_parabolic(
-          (workspace + offset + sx * y),
-          sy - y, sx, wy, 
-          black_border || (y > 0), black_border
-        );
-      });
-    }
-  }
-
-  pool.join();
-  pool.start(parallel);
-
-  for (y = 0; y < sy; y++) {
-    for (x = 0; x < sx; x++) {
-      offset = x + sx * y;
-      pool.enqueue([sz, sxy, workspace, wz, black_border, offset](){
-        int64_t z = 0;
-        for (z = 0; z < sz; z++) {
-          if (workspace[offset + sxy*z]) {
-            break;
-          }
-        }
-        _squared_edt_1d_parabolic(
-          (workspace + offset + sxy * z), 
-          sz - z, sxy, wz, 
-          black_border || (z > 0), black_border
-        );
-      });
-    }
-  }
-
-  pool.join();
-
-  if (!black_border) {
-    toinfinite(workspace, voxels);
-  }
-
-  return workspace; 
+  return _edt3dsq<T>(binaryimg, sx, sy, sz, wx, wy, wz, black_border, parallel, workspace);
 }
 
 // about 20% faster on binary images by skipping
@@ -637,43 +506,17 @@ float* _edt2dsq(
     const bool black_border=false, const int parallel=1,
     float* workspace=NULL
   ) {
-
-  const int64_t voxels = sx * sy;
-
   if (workspace == NULL) {
-    workspace = new float[voxels]();
+    workspace = new float[sx * sy]();
   }
 
-  for (int64_t y = 0; y < sy; y++) { 
-    squared_edt_1d_multi_seg<T>(
-      (input + sx * y), (workspace + sx * y), 
-      sx, 1, wx, black_border
-    ); 
-  }
-
-  if (!black_border) {
-    tofinite(workspace, voxels);
-  }
-
-  ThreadPool pool(parallel);
-
-  for (int64_t x = 0; x < sx; x++) {
-    pool.enqueue([input, x, workspace, sy, sx, wy, black_border](){
-      squared_edt_1d_parabolic_multi_seg<T>(
-        (input + x), 
-        (workspace + x), 
-        sy, sx, wy,
-        black_border
-      );
-    });
-  }
-
-  pool.join();
-
-  if (!black_border) {
-    toinfinite(workspace, voxels);
-  }
-
+  // the contiguous axis comes last
+  const int64_t shape[2] = { sy, sx };
+  const float anisotropy[2] = { wy, wx };
+  nd::edtsq(
+    nd::LabelSource<T>{input, 1}, workspace,
+    shape, anisotropy, /*dims=*/2, black_border, parallel
+  );
   return workspace;
 }
 
@@ -684,51 +527,7 @@ float* _binary_edt2dsq(T* binaryimg,
   const float wx, const float wy,
   const bool black_border=false, const int parallel=1,
   float* workspace=NULL) {
-
-  const int64_t voxels = sx * sy;
-  int64_t x,y;
-
-  if (workspace == NULL) {
-    workspace = new float[sx * sy]();
-  }
-
-  for (y = 0; y < sy; y++) { 
-    squared_edt_1d_multi_seg<T>(
-      (binaryimg + sx * y), (workspace + sx * y), 
-      sx, 1, wx, black_border
-    ); 
-  }
-
-  if (!black_border) {
-    tofinite(workspace, voxels);
-  }
-
-  ThreadPool pool(parallel);
-
-  for (x = 0; x < sx; x++) {
-    pool.enqueue([workspace, x, sx, sy, wy, black_border](){
-      int64_t y = 0;
-      for (y = 0; y < sy; y++) {
-        if (workspace[x + y * sx]) {
-          break;
-        }
-      }
-
-      _squared_edt_1d_parabolic(
-        (workspace + x + y * sx), 
-        sy - y, sx, wy,
-        black_border || (y > 0), black_border
-      );
-    });
-  }
-
-  pool.join();
-
-  if (!black_border) {
-    toinfinite(workspace, voxels);
-  }
-
-  return workspace;
+  return _edt2dsq<T>(binaryimg, sx, sy, wx, wy, black_border, parallel, workspace);
 }
 
 // skipping multi-seg logic results in a large speedup

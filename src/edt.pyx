@@ -91,14 +91,16 @@ cdef extern from "edt_voxel_graph.hpp" namespace "pyedt":
     T* labels, GRAPH_TYPE* graph,
     int64_t sx, int64_t sy,
     float wx, float wy,
-    native_bool black_border, float* workspace
-  ) nogil 
+    native_bool black_border, float* workspace, int parallel,
+    float wall_distance
+  ) except + nogil
   cdef float* _edt3dsq_voxel_graph[T,GRAPH_TYPE](
     T* labels, GRAPH_TYPE* graph,
     int64_t sx, int64_t sy, int64_t sz, 
     float wx, float wy, float wz,
-    native_bool black_border, float* workspace
-  ) nogil
+    native_bool black_border, float* workspace, int parallel,
+    float wall_distance
+  ) except + nogil
   cdef mapcpp[T, vector[cpp_pair[int64_t,int64_t]]] extract_runs[T](
     T* labels, int64_t voxels
   )
@@ -128,7 +130,8 @@ def nvl(val, default_val):
 @cython.binding(True)
 def sdf(
   data, anisotropy=None, black_border=False,
-  int parallel = 1, voxel_graph=None, order=None
+  int parallel = 1, voxel_graph=None, order=None,
+  float wall_distance=1.0
 ):
   """
   Computes the anisotropic Signed Distance Function (SDF) using the Euclidean
@@ -151,6 +154,7 @@ def sdf(
       image to be surrounded by zeros.
     parallel: number of threads to use (only applies to 2D and 3D)
     order: no longer functional, for backwards compatibility
+    voxel_graph, wall_distance: see edt
   Returns: SDF of data
   """
   def fn(labels):
@@ -160,6 +164,7 @@ def sdf(
       black_border=black_border,
       parallel=parallel,
       voxel_graph=voxel_graph,
+      wall_distance=wall_distance,
     )
   dt = fn(data)
   dt -= fn(data == 0)
@@ -168,7 +173,8 @@ def sdf(
 @cython.binding(True)
 def sdfsq(
   data, anisotropy=None, black_border=False,
-  int parallel = 1, voxel_graph=None
+  int parallel = 1, voxel_graph=None,
+  float wall_distance=1.0
 ):
   """
   sdfsq(data, anisotropy=None, black_border=False, order="K", parallel=1)
@@ -196,6 +202,7 @@ def sdfsq(
     black_border: (boolean) if true, consider the edge of the
       image to be surrounded by zeros.
     parallel: number of threads to use (only applies to 2D and 3D)
+    voxel_graph, wall_distance: see edt
 
   Returns: squared SDF of data
   """
@@ -206,6 +213,7 @@ def sdfsq(
       black_border=black_border,
       parallel=parallel,
       voxel_graph=voxel_graph,
+      wall_distance=wall_distance,
     )
   return fn(data) - fn(data == 0)
 
@@ -213,6 +221,7 @@ def sdfsq(
 def edt(
   data, anisotropy=None, black_border=False, 
   int parallel=1, voxel_graph=None, order=None,
+  float wall_distance=1.0
 ):
   """
   Computes the anisotropic Euclidean Distance Transform (EDT) of 1D, 2D, or 3D numpy arrays.
@@ -243,16 +252,25 @@ def edt(
       See https://github.com/seung-lab/connected-components-3d/blob/master/cc3d.pyx#L743-L783
       for details.
     order: no longer functional, for backwards compatibility
+    wall_distance: distance to a direction that voxel_graph does not
+      allow, in voxels. 1 (default) is the distance to the voxel on the other
+      side, as if it had a different label. 0.5 is the distance to the
+      face between the two voxels. With voxel_graph, this also
+      applies to the edge of the image if black_border is set.
 
   Returns: EDT of data
   """
-  dt = edtsq(data, anisotropy, black_border, parallel, voxel_graph)
+  dt = edtsq(
+    data, anisotropy, black_border, parallel, voxel_graph,
+    wall_distance=wall_distance
+  )
   return np.sqrt(dt,dt)
 
 @cython.binding(True)
 def edtsq(
   data, anisotropy=None, native_bool black_border=False, 
   int parallel=1, voxel_graph=None, order=None,
+  float wall_distance=1.0
 ):
   """
   Computes the squared anisotropic Euclidean Distance Transform (EDT) of 1D, 2D, or 3D numpy arrays.
@@ -278,6 +296,7 @@ def edtsq(
       image to be surrounded by zeros.
     parallel: number of threads to use (only applies to 2D and 3D)
     order: no longer functional, for backwards compatibility
+    voxel_graph, wall_distance: see edt
 
   Returns: Squared EDT of data
   """
@@ -299,6 +318,9 @@ def edtsq(
   if voxel_graph is not None and dims not in (2,3):
     raise TypeError("Voxel connectivity graph is only supported for 2D and 3D. Got {}.".format(dims))
 
+  if wall_distance not in (0.5, 1.0):
+    raise ValueError(f"wall_distance must be 1 or 0.5. Got {wall_distance}")
+
   if voxel_graph is not None:
     if order == 'C':
       voxel_graph = np.ascontiguousarray(voxel_graph)
@@ -310,10 +332,10 @@ def edtsq(
     return edt1dsq(data, anisotropy, black_border)
   elif dims == 2:
     anisotropy = nvl(anisotropy, (1.0, 1.0))
-    return edt2dsq(data, anisotropy, black_border, parallel=parallel, voxel_graph=voxel_graph)
+    return edt2dsq(data, anisotropy, black_border, parallel, voxel_graph, wall_distance)
   elif dims == 3:
     anisotropy = nvl(anisotropy, (1.0, 1.0, 1.0))
-    return edt3dsq(data, anisotropy, black_border, parallel=parallel, voxel_graph=voxel_graph)
+    return edt3dsq(data, anisotropy, black_border, parallel, voxel_graph, wall_distance)
   else:
     raise TypeError("Multi-Label EDT library only supports up to 3 dimensions got {}.".format(dims))
 
@@ -610,18 +632,22 @@ def edt1dsq(data, anisotropy=1.0, native_bool black_border=False):
 def edt2d(
   data, anisotropy=(1.0, 1.0), 
   native_bool black_border=False,
-  parallel=1, voxel_graph=None
+  parallel=1, voxel_graph=None,
+  float wall_distance=1.0
 ):
-  result = edt2dsq(data, anisotropy, black_border, parallel, voxel_graph)
+  result = edt2dsq(data, anisotropy, black_border, parallel, voxel_graph, wall_distance)
   return np.sqrt(result, result)
 
 def edt2dsq(
   data, anisotropy=(1.0, 1.0), 
   native_bool black_border=False,
-  parallel=1, voxel_graph=None
+  parallel=1, voxel_graph=None,
+  float wall_distance=1.0
 ):
   if voxel_graph is not None:
-    return __edt2dsq_voxel_graph(data, voxel_graph, anisotropy, black_border)
+    return __edt2dsq_voxel_graph(
+      data, voxel_graph, anisotropy, black_border, parallel, wall_distance
+    )
   return __edt2dsq(data, anisotropy, black_border, parallel)
 
 def __edt2dsq(
@@ -723,7 +749,8 @@ def __edt2dsq(
 def __edt2dsq_voxel_graph(
     data, voxel_graph, anisotropy=(1.0, 1.0), 
     native_bool black_border=False,
-  ):
+  int parallel=1, float wall_distance=1.0
+):
   cdef uint8_t[:,:] arr_memview8
   cdef uint16_t[:,:] arr_memview16
   cdef uint32_t[:,:] arr_memview32
@@ -763,7 +790,7 @@ def __edt2dsq_voxel_graph(
       sx, sy,
       ax, ay,
       black_border,
-      &outputview[0]
+      &outputview[0], parallel, wall_distance
     )
   elif data.dtype in (np.uint16, np.int16):
     arr_memview16 = data.astype(np.uint16)
@@ -773,7 +800,7 @@ def __edt2dsq_voxel_graph(
       sx, sy,
       ax, ay,
       black_border,
-      &outputview[0]      
+      &outputview[0], parallel, wall_distance
     )
   elif data.dtype in (np.uint32, np.int32):
     arr_memview32 = data.astype(np.uint32)
@@ -783,7 +810,7 @@ def __edt2dsq_voxel_graph(
       sx, sy,
       ax, ay,
       black_border,
-      &outputview[0]      
+      &outputview[0], parallel, wall_distance
     )
   elif data.dtype in (np.uint64, np.int64):
     arr_memview64 = data.astype(np.uint64)
@@ -793,7 +820,7 @@ def __edt2dsq_voxel_graph(
       sx, sy,
       ax, ay,
       black_border,
-      &outputview[0]      
+      &outputview[0], parallel, wall_distance
     )
   elif data.dtype == np.float32:
     arr_memviewfloat = data
@@ -803,7 +830,7 @@ def __edt2dsq_voxel_graph(
       sx, sy,
       ax, ay,
       black_border,
-      &outputview[0]      
+      &outputview[0], parallel, wall_distance
     )
   elif data.dtype == np.float64:
     arr_memviewdouble = data
@@ -813,7 +840,7 @@ def __edt2dsq_voxel_graph(
       sx, sy,
       ax, ay,
       black_border,
-      &outputview[0]      
+      &outputview[0], parallel, wall_distance
     )
   elif data.dtype == bool:
     arr_memview8 = data.view(np.uint8)
@@ -823,7 +850,7 @@ def __edt2dsq_voxel_graph(
       sx, sy,
       ax, ay,
       black_border,
-      &outputview[0]      
+      &outputview[0], parallel, wall_distance
     )
 
   return output.reshape( data.shape, order=order)
@@ -831,18 +858,22 @@ def __edt2dsq_voxel_graph(
 def edt3d(
   data, anisotropy=(1.0, 1.0, 1.0), 
   native_bool black_border=False,
-  parallel=1, voxel_graph=None
+  parallel=1, voxel_graph=None,
+  float wall_distance=1.0
 ):
-  result = edt3dsq(data, anisotropy, black_border, parallel, voxel_graph)
+  result = edt3dsq(data, anisotropy, black_border, parallel, voxel_graph, wall_distance)
   return np.sqrt(result, result)
 
 def edt3dsq(
   data, anisotropy=(1.0, 1.0, 1.0), 
   native_bool black_border=False,
-  int parallel=1, voxel_graph=None
+  int parallel=1, voxel_graph=None,
+  float wall_distance=1.0
 ):
   if voxel_graph is not None:
-    return __edt3dsq_voxel_graph(data, voxel_graph, anisotropy, black_border)
+    return __edt3dsq_voxel_graph(
+      data, voxel_graph, anisotropy, black_border, parallel, wall_distance
+    )
   return __edt3dsq(data, anisotropy, black_border, parallel)
 
 def __edt3dsq(
@@ -946,7 +977,8 @@ def __edt3dsq_voxel_graph(
     data, voxel_graph, 
     anisotropy=(1.0, 1.0, 1.0), 
     native_bool black_border=False,
-  ):
+  int parallel=1, float wall_distance=1.0
+):
   cdef uint8_t[:,:,:] arr_memview8
   cdef uint16_t[:,:,:] arr_memview16
   cdef uint32_t[:,:,:] arr_memview32
@@ -987,7 +1019,7 @@ def __edt3dsq_voxel_graph(
       sx, sy, sz,
       ax, ay, az,
       black_border,
-      <float*>&outputview[0]
+      <float*>&outputview[0], parallel, wall_distance
     )
   elif data.dtype in (np.uint16, np.int16):
     arr_memview16 = data.astype(np.uint16)
@@ -997,7 +1029,7 @@ def __edt3dsq_voxel_graph(
       sx, sy, sz,
       ax, ay, az,
       black_border,
-      <float*>&outputview[0]
+      <float*>&outputview[0], parallel, wall_distance
     )
   elif data.dtype in (np.uint32, np.int32):
     arr_memview32 = data.astype(np.uint32)
@@ -1007,7 +1039,7 @@ def __edt3dsq_voxel_graph(
       sx, sy, sz,
       ax, ay, az,
       black_border,
-      <float*>&outputview[0]
+      <float*>&outputview[0], parallel, wall_distance
     )
   elif data.dtype in (np.uint64, np.int64):
     arr_memview64 = data.astype(np.uint64)
@@ -1017,7 +1049,7 @@ def __edt3dsq_voxel_graph(
       sx, sy, sz,
       ax, ay, az,
       black_border,
-      <float*>&outputview[0]
+      <float*>&outputview[0], parallel, wall_distance
     )
   elif data.dtype == np.float32:
     arr_memviewfloat = data
@@ -1027,7 +1059,7 @@ def __edt3dsq_voxel_graph(
       sx, sy, sz,
       ax, ay, az,
       black_border,
-      <float*>&outputview[0]
+      <float*>&outputview[0], parallel, wall_distance
     )
   elif data.dtype == np.float64:
     arr_memviewdouble = data
@@ -1037,7 +1069,7 @@ def __edt3dsq_voxel_graph(
       sx, sy, sz,
       ax, ay, az,
       black_border,
-      <float*>&outputview[0]
+      <float*>&outputview[0], parallel, wall_distance
     )
   elif data.dtype == bool:
     arr_memview8 = data.view(np.uint8)
@@ -1047,7 +1079,7 @@ def __edt3dsq_voxel_graph(
       sx, sy, sz,
       ax, ay, az,
       black_border,
-      <float*>&outputview[0]
+      <float*>&outputview[0], parallel, wall_distance
     )
 
   return output.reshape(data.shape, order=order)
