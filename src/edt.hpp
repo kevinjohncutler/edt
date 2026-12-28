@@ -1,18 +1,12 @@
 /*
- * Graph-First Euclidean Distance Transform (ND)
+ * Euclidean Distance Transform (ND)
  *
  * Input: a labels array or a pre-built voxel connectivity graph
  *        (bit-encoded uint8 for 1-4D, uint16 for 5-8D, uint32 for 9-16D, uint64 for 17-32D).
  *
- * Pipeline (edtsq / edtsq_from_labels_fused):
- *   1. Build a compact connectivity graph: each voxel stores a bitmask of
- *      forward edges plus a foreground marker at bit 0.
- *   2. Run all EDT passes directly from the graph -- no intermediate segment label array:
- *      - Pass 0 (innermost axis): Rosenfeld-Pfaltz scan detects boundaries from graph
- *        edge bits and writes squared 1D distances.
- *      - Passes 1..N-1: parabolic envelope reads graph edge bits per scanline in-place.
- *   O(N) per scanline, parallelized across scanlines.
- *   For edtsq_from_graph: step 1 is skipped (caller supplies the pre-built graph).
+ * edtnd.hpp computes the distances, one axis at a time, straight from the
+ * labels or from the graph. This file adds the thread pool, graph building,
+ * expand_labels, and feature_transform.
  *
  * See src/README.md for graph bit encoding, memory layout, and algorithm details.
  */
@@ -33,6 +27,7 @@
 #include <unordered_map>
 #include <vector>
 #include "threadpool.h"
+#include "edtnd.hpp"
 #ifdef EDT_ENABLE_BENCH_BACKENDS
 // Benchmark-only (the EDT_POOL_BACKEND switch): alternate worker backends for
 // the new-vs-old A/B. The taskqueue baseline includes the actual pre-PR pool
@@ -261,619 +256,45 @@ inline void dispatch_parallel(size_t threads, size_t total, size_t max_chunks, F
     pool.parallel(steal);
 }
 
-// Precomputed per-pass iteration layout for an EDT axis pass.
-// Gathers all "other" (non-axis) dimensions and their strides, and
-// exposes for_each_line() to iterate every scanline in a slice range.
-struct AxisPassInfo {
-    size_t num_other = 0;   // number of non-axis dims
-    size_t other_extents[EDT_MAX_DIMS];   // extents of non-axis dims (in shape order)
-    size_t other_strides[EDT_MAX_DIMS];   // strides of non-axis dims
-    size_t total_lines = 1; // product of all other extents
-    size_t first_extent  = 1;  // extent of first other dim  (parallelized over)
-    size_t first_stride  = 0;  // stride of first other dim
-    size_t rest_prod  = 1;  // product of other_extents[1..num_other-1]
-
-    AxisPassInfo(const size_t* shape, const size_t* strides,
-                 size_t dims, size_t axis) {
-        for (size_t d = 0; d < dims; d++) {
-            if (d == axis) continue;
-            other_extents[num_other] = shape[d];
-            other_strides[num_other] = strides[d];
-            total_lines *= shape[d];
-            num_other++;
-        }
-        if (num_other > 0) {
-            first_extent = other_extents[0];
-            first_stride = other_strides[0];
-            for (size_t d = 1; d < num_other; d++)
-                rest_prod *= other_extents[d];
-        }
-    }
-
-    // Call fn(base) for every scanline starting offset whose first-other-dim
-    // index falls in [begin, end).  Handles 1D and ND sub-iteration.
-    //
-    // For the ND branch, coords[1..num_other-1] are guaranteed to return to
-    // all-zeros after exactly rest_prod inner iterations, so they are
-    // initialized once and not re-initialized per i0 row.
-    template <typename F>
-    void for_each_line(size_t begin, size_t end, F fn) const {
-        if (num_other <= 1) {
-            // Simple path: one scanline per first-dim row
-            for (size_t i0 = begin; i0 < end; i0++)
-                fn(i0 * first_stride);
-        } else {
-            // ND path: iterate the inner dims with a multi-dim counter.
-            // coords reused across i0 rows; invariant: all-zero at start of each row.
-            size_t coords[EDT_MAX_DIMS] = {};
-            for (size_t i0 = begin; i0 < end; i0++) {
-                size_t base = i0 * first_stride;
-                for (size_t i = 0; i < rest_prod; i++) {
-                    fn(base);
-                    for (size_t d = 1; d < num_other; d++) {
-                        coords[d]++;
-                        base += other_strides[d];
-                        if (coords[d] < other_extents[d]) break;
-                        base -= coords[d] * other_strides[d];
-                        coords[d] = 0;
-                    }
-                }
-            }
-        }
-    }
-};
-
 template <typename T>
 inline float sq(T x) { return float(x) * float(x); }
 
-/*
- * Pass 0 from Graph
- *
- * Reads the voxel connectivity graph and computes the Rosenfeld-Pfaltz
- * 1D EDT (pass 0) directly. Does not write segment labels.
- */
-template <typename GRAPH_T>
-inline void squared_edt_1d_from_graph_direct(
-    const GRAPH_T* graph,
-    float* d,
-    const int n,
-    const int64_t stride,
-    const GRAPH_T axis_bit,
-    const float anisotropy,
-    const bool black_border
-) {
-    if (n <= 0) return;
-
-    const float wsq = anisotropy * anisotropy;
-    int i = 0;
-
-    while (i < n) {
-        // Check if this voxel is background (graph == 0)
-        if (graph[i * stride] == 0) {
-            d[i * stride] = 0.0f;
-            i++;
-            continue;
-        }
-
-        // Foreground: find segment extent using connectivity bits
-        const int seg_start = i;
-        GRAPH_T edge = graph[i * stride];
-        i++;
-
-        // Follow connectivity along axis
-        while (i < n && (edge & axis_bit)) {
-            edge = graph[i * stride];
-            if (edge == 0) break;
-            i++;
-        }
-        const int seg_len = i - seg_start;
-
-        // Compute squared EDT for this segment.
-        // Store squared distances directly to avoid a separate squaring pass.
-        const bool left_border = (seg_start > 0) || black_border;
-        const bool right_border = (i < n) || black_border;
-
-        // Forward pass: squared distance from left border
-        if (left_border) {
-            for (int k = 0; k < seg_len; k++) {
-                d[(seg_start + k) * stride] = wsq * sq(k + 1);
-            }
-        } else {
-            const float inf = std::numeric_limits<float>::infinity();
-            for (int k = 0; k < seg_len; k++) {
-                d[(seg_start + k) * stride] = inf;
-            }
-        }
-
-        // Backward pass: take min with squared distance from right border
-        if (right_border) {
-            for (int k = seg_len - 1; k >= 0; k--) {
-                const float v_sq = wsq * sq(seg_len - k);
-                const int64_t idx = (seg_start + k) * stride;
-                if (v_sq < d[idx]) {
-                    d[idx] = v_sq;
-                }
-            }
-        }
-    }
-}
-
 //-----------------------------------------------------------------------------
-// Pass 0 from Graph (parallel dispatch)
+// Distances (edtnd.hpp) on this file's thread pool
 //-----------------------------------------------------------------------------
 
-template <typename GRAPH_T>
-inline void edt_pass0_from_graph_direct_parallel(
-    const GRAPH_T* graph,
+template <typename SOURCE>
+inline void edtsq_from_source(
+    const SOURCE& source,
     float* output,
     const size_t* shape,
-    const size_t* strides,
-    const size_t dims,
-    const size_t axis,
-    const GRAPH_T axis_bit,
-    const float anisotropy,
-    const bool black_border,
-    const int parallel
-) {
-    if (dims == 0) return;
-    const int n = int(shape[axis]);
-    const int64_t axis_stride = strides[axis];
-    if (n == 0) return;
-
-    const AxisPassInfo info(shape, strides, dims, axis);
-    const size_t threads = compute_threads(parallel, info.total_lines, (size_t)n);
-
-    auto process_range = [&](size_t begin, size_t end) {
-        info.for_each_line(begin, end, [&](size_t base) {
-            squared_edt_1d_from_graph_direct<GRAPH_T>(
-                graph + base, output + base,
-                n, axis_stride, axis_bit, anisotropy, black_border
-            );
-        });
-    };
-
-    dispatch_parallel(threads, info.first_extent, threads, process_range);
-}
-
-/*
- * Parabolic Pass from Graph
- *
- * Reads voxel connectivity graph directly; no separate segment label
- * building step.
- */
-template <typename GRAPH_T>
-inline void squared_edt_1d_parabolic_from_graph_ws(
-    const GRAPH_T* graph,
-    float* f,
-    const int n,
-    const int64_t stride,
-    const GRAPH_T axis_bit,
-    const float anisotropy,
-    const bool black_border,
-    int* v,
-    float* ff,
-    float* ranges
-) {
-    if (n <= 0) return;
-
-    constexpr int SMALL_THRESHOLD = 8;
-    const float wsq = anisotropy * anisotropy;
-
-    // Fast path for small segments: O(n^2) brute force
-    auto process_small_run = [&](int start, int len, bool left_border, bool right_border) {
-        float original[SMALL_THRESHOLD];
-        for (int q = 0; q < len; ++q) {
-            original[q] = f[(start + q) * stride];
-        }
-        for (int j = 0; j < len; ++j) {
-            float best = original[j];
-            if (left_border) {
-                const float cap_left = wsq * sq(j + 1);
-                if (cap_left < best) best = cap_left;
-            }
-            if (right_border) {
-                const float cap_right = wsq * sq(len - j);
-                if (cap_right < best) best = cap_right;
-            }
-            for (int q = 0; q < len; ++q) {
-                const float candidate = original[q] + wsq * sq(j - q);
-                if (candidate < best) best = candidate;
-            }
-            f[(start + j) * stride] = best;
-        }
-    };
-
-    // Parabolic envelope for larger segments
-    auto process_large_run = [&](int start, int len, bool left_border, bool right_border) {
-        // Copy to workspace
-        for (int i = 0; i < len; i++) {
-            ff[i] = f[(start + i) * stride];
-        }
-
-        // Skip INF-valued sources when building the parabolic envelope.
-        // INF sources never win the minimum, and INF - INF = NaN corrupts
-        // the intersection formula, leaving all subsequent ranges as NaN
-        // and preventing the output pass from ever advancing k.
-        int first_src = 0;
-        while (first_src < len && std::isinf(ff[first_src])) first_src++;
-
-        int k = 0;
-        // If all sources are INF, fall back to v[0]=0 with ff[0]=INF so
-        // the output pass correctly produces INF (borders still applied).
-        v[0] = (first_src < len) ? first_src : 0;
-        ranges[0] = -std::numeric_limits<float>::infinity();
-        ranges[1] = std::numeric_limits<float>::infinity();
-
-        // Intersection of the two parabolas centered at ff[a] and ff[b].
-        // Use double arithmetic to avoid catastrophic cancellation when
-        // ff[b] - ff[a] is tiny relative to the large squared-distance values.
-        auto intersect = [&](int a, int b) -> float {
-            const double d1 = double(b - a) * double(wsq);
-            return float((double(ff[b]) - double(ff[a]) + d1 * double(a + b)) / (2.0 * d1));
-        };
-
-        float s;
-        const int loop_start = (first_src < len) ? first_src + 1 : len;
-        for (int i = loop_start; i < len; i++) {
-            if (std::isinf(ff[i])) continue;  // INF never wins the minimum
-
-            s = intersect(v[k], i);
-            while (k > 0 && s <= ranges[k]) {
-                k--;
-                s = intersect(v[k], i);
-            }
-
-            k++;
-            v[k] = i;
-            ranges[k] = s;
-            ranges[k + 1] = std::numeric_limits<float>::infinity();
-        }
-
-        // Output pass: use specialized loops to avoid per-iteration conditionals
-        k = 0;
-        if (left_border && right_border) {
-            // Both borders: take min of border distances and parabolic result
-            for (int i = 0; i < len; i++) {
-                while (ranges[k + 1] < i) k++;
-                const float parabola = wsq * sq(i - v[k]) + ff[v[k]];
-                const float border   = wsq * std::fminf(sq(i + 1), sq(len - i));
-                f[(start + i) * stride] = std::fminf(border, parabola);
-            }
-        } else if (left_border) {
-            for (int i = 0; i < len; i++) {
-                while (ranges[k + 1] < i) k++;
-                f[(start + i) * stride] = std::fminf(wsq * sq(i + 1), wsq * sq(i - v[k]) + ff[v[k]]);
-            }
-        } else if (right_border) {
-            for (int i = 0; i < len; i++) {
-                while (ranges[k + 1] < i) k++;
-                f[(start + i) * stride] = std::fminf(wsq * sq(len - i), wsq * sq(i - v[k]) + ff[v[k]]);
-            }
-        } else {
-            // No borders - just parabolic result
-            for (int i = 0; i < len; i++) {
-                while (ranges[k + 1] < i) k++;
-                f[(start + i) * stride] = wsq * sq(i - v[k]) + ff[v[k]];
-            }
-        }
-    };
-
-    // Scan graph to find foreground segments (single pass)
-    // Key insight: segment boundary when prev didn't connect forward (!(prev & axis_bit))
-    // Background has graph=0, so axis_bit check handles both cases
-
-    // Skip leading background
-    int i = 0;
-    while (i < n && graph[i * stride] == 0) i++;
-    if (i >= n) return;
-
-    int seg_start = i;
-    GRAPH_T g = graph[i * stride];
-    i++;
-
-    while (i < n) {
-        const GRAPH_T prev_g = g;
-        g = graph[i * stride];
-
-        // Boundary if previous didn't connect forward
-        // Note: axis_bit encodes connectivity, so if current is background,
-        // previous won't have axis_bit set (labels differ). No need for g==0 check.
-        if (!(prev_g & axis_bit)) {
-            // Process segment [seg_start, i)
-            const int seg_len = i - seg_start;
-            const bool left_border = (seg_start > 0) || black_border;
-            if (seg_len <= SMALL_THRESHOLD) {
-                process_small_run(seg_start, seg_len, left_border, true);
-            } else {
-                process_large_run(seg_start, seg_len, left_border, true);
-            }
-
-            // Skip background, find next segment start
-            while (i < n && graph[i * stride] == 0) i++;
-            if (i >= n) return;
-            seg_start = i;
-            g = graph[i * stride];
-        }
-        i++;
-    }
-
-    // Final segment
-    const int seg_len = n - seg_start;
-    const bool left_border = (seg_start > 0) || black_border;
-    if (seg_len <= SMALL_THRESHOLD) {
-        process_small_run(seg_start, seg_len, left_border, black_border);
-    } else {
-        process_large_run(seg_start, seg_len, left_border, black_border);
-    }
-}
-
-//-----------------------------------------------------------------------------
-// Parabolic Pass from Graph (parallel dispatch)
-//-----------------------------------------------------------------------------
-
-template <typename GRAPH_T>
-inline void edt_pass_parabolic_from_graph_fused_parallel(
-    const GRAPH_T* graph,
-    float* output,
-    const size_t* shape,
-    const size_t* strides,
-    const size_t dims,
-    const size_t axis,
-    const GRAPH_T axis_bit,
-    const float anisotropy,
-    const bool black_border,
-    const int parallel
-) {
-    if (dims == 0) return;
-    const int n = int(shape[axis]);
-    const int64_t axis_stride = strides[axis];
-    if (n == 0) return;
-
-    const AxisPassInfo info(shape, strides, dims, axis);
-    const size_t threads = compute_threads(parallel, info.total_lines, (size_t)n);
-
-    auto process_range = [&](size_t begin, size_t end) {
-        std::vector<int>   v(n);
-        std::vector<float> ff(n), ranges(n + 1);
-        info.for_each_line(begin, end, [&](size_t base) {
-            squared_edt_1d_parabolic_from_graph_ws<GRAPH_T>(
-                graph + base, output + base, n, axis_stride, axis_bit,
-                anisotropy, black_border, v.data(), ff.data(), ranges.data()
-            );
-        });
-    };
-
-    dispatch_parallel(threads, info.first_extent, threads, process_range);
-}
-
-//-----------------------------------------------------------------------------
-// Walls that end inside a label
-//-----------------------------------------------------------------------------
-
-// Lowers line[x] to min(line[x], f[q] + (w * (x - q))^2) over the sorted
-// positions q, using their lower envelope. Results of `top` or more are not
-// needed and may be left out. v and z are scratch space.
-inline void lower_by_parabolas(
-    const std::vector<float>& f, const std::vector<int64_t>& positions,
-    std::vector<float>& line, const float w, const float top,
-    std::vector<int64_t>& v, std::vector<double>& z
-) {
-    const double n = double(line.size());
-    const float wsq = w * w;
-    v.clear();
-    z.clear();
-    for (const int64_t q : positions) {
-        double start = -std::numeric_limits<double>::infinity();
-        while (!v.empty()) {
-            const int64_t p = v.back();
-            const double s = (double(f[q]) - double(f[p])) / (2.0 * wsq * double(q - p))
-                             + 0.5 * double(q + p);
-            if (s > z.back()) {
-                start = s;
-                break;
-            }
-            v.pop_back();
-            z.pop_back();
-        }
-        v.push_back(q);
-        z.push_back(start);
-    }
-    for (size_t j = 0; j < v.size(); j++) {
-        const float fq = f[v[j]];
-        if (fq >= top) continue;
-        const double q = double(v[j]);
-        const double reach = std::sqrt(double(top) - double(fq)) / w + 1;
-        // One voxel of overlap absorbs rounding; the minimum makes it harmless.
-        const double stop = j + 1 < v.size() ? z[j + 1] + 2 : n;
-        const int64_t begin = int64_t(std::max({0.0, z[j] - 1, q - reach}));
-        const int64_t end = int64_t(std::min({n, stop, q + reach + 1}));
-        for (int64_t x = begin; x < end; x++) {
-            const float d = float(int(x - v[j]));
-            const float value = fq + wsq * d * d;
-            line[x] = value < line[x] ? value : line[x];
-        }
-    }
-}
-
-/*
- * The pass along `axis` only sees a wall from the lines that cross it. The
- * axes processed later carry that sideways, but those processed before it
- * (all axes after `axis`) do not. This does, by lowering `output`.
- *
- * Only loose ends matter. Say there is a wall between voxels p and p+1 of a
- * line. Seen from the side of a neighboring line, it is no nearer than that
- * line's own wall at p, or than a wall between the two lines at p or p+1.
- * Only if there is neither does the wall have to be carried over. Graphs
- * built from labels have no loose ends.
- */
-template <typename GRAPH_T>
-inline void spread_wall_ends(
-    const GRAPH_T* graph,
-    float* output,
-    const size_t* shape,
-    const size_t* strides,
-    const size_t dims,
-    const size_t axis,
     const float* anisotropy,
+    const size_t dims,
+    const bool black_border,
     const int parallel
 ) {
-    const float inf = std::numeric_limits<float>::infinity();
-    const size_t n = shape[axis];
-    const size_t slice = strides[axis];     // voxels with one position along axis
-    const size_t block = n * slice;
-    const size_t total = strides[0] * shape[0];
-    const size_t nx = shape[dims - 1];
-    if (n < 2) return;
+    if (dims == 0) return;
+    if (dims > EDT_MAX_DIMS) {
+        throw std::invalid_argument("EDT supports at most 32 dimensions");
+    }
+    int64_t extents[EDT_MAX_DIMS];
+    size_t total = 1;
+    for (size_t d = 0; d < dims; d++) {
+        extents[d] = int64_t(shape[d]);
+        total *= shape[d];
+    }
+    if (total == 0) return;
 
-    // Find the voxels before each wall that has a loose end.
-    const int wall_shift = int(2 * (dims - 1 - axis) + 1);
-    std::vector<size_t> ends;
-    std::mutex ends_mutex;
-    const size_t rows = total / nx;
-    size_t threads = compute_threads(parallel, rows, nx);
-    dispatch_parallel(threads, rows, threads, [&](size_t begin, size_t end) {
-        std::vector<size_t> found;
-        for (size_t row = begin; row < end; row++) {
-            const size_t base = row * nx;
-            if (base / slice % n == n - 1) continue;
-            for (size_t side = dims - 1; side > axis; side--) {
-                const bool inner = side == dims - 1;
-                const size_t step = strides[side];
-                if (!inner && base / step % shape[side] == shape[side] - 1) continue;
-                const int side_shift = int(2 * (dims - 1 - side) + 1);
-                const GRAPH_T* a = graph + base;          // this line
-                const GRAPH_T* b = a + step;              // the neighboring line
-                const GRAPH_T* next = a + slice;          // this line, across the wall
-                const size_t len = inner ? nx - 1 : nx;
-                auto loose = [&](size_t x) {
-                    return GRAPH_T(GRAPH_T(GRAPH_T(a[x] ^ b[x]) >> wall_shift)
-                                   & GRAPH_T(GRAPH_T(a[x] & next[x]) >> side_shift));
-                };
-                GRAPH_T any = 0;
-                for (size_t x = 0; x < len; x++) any |= loose(x);
-                if (!(any & 1)) continue;
-                for (size_t x = 0; x < len; x++) {
-                    if (!(loose(x) & 1)) continue;
-                    const bool open = (a[x] >> wall_shift) & 1;
-                    found.push_back(base + x + (open ? step : 0));
-                }
-            }
-        }
-        if (!found.empty()) {
-            std::lock_guard<std::mutex> lock(ends_mutex);
-            ends.insert(ends.end(), found.begin(), found.end());
-        }
-    });
-    if (ends.empty()) return;
-    std::sort(ends.begin(), ends.end());
-
-    // Each slice is independent: collect the ends that can matter to it, then
-    // spread them along the axes after `axis`.
-    const float w = anisotropy[axis];
-    const size_t slices = total / slice;
-    threads = compute_threads(parallel, slices, slice);
-    dispatch_parallel(threads, slices, threads * ND_CHUNKS_PER_THREAD, [&](size_t begin, size_t end) {
-        std::vector<float> field(slice, inf);     // squared distance to the ends
-        std::vector<float> f, line, lowest, spread;
-        std::vector<int64_t> positions, v;
-        std::vector<double> z;
-        for (size_t t = begin; t < end; t++) {
-            float* out = output + t * slice;
-            const size_t base = t / n * block;
-            const int64_t y = int64_t(t % n);
-            const auto lo = std::lower_bound(ends.begin(), ends.end(), base);
-            const auto hi = std::lower_bound(lo, ends.end(), base + block);
-            if (lo == hi) continue;
-
-            // Ends farther than the largest distance in the slice cannot matter.
-            float top = 0;
-            for (size_t i = 0; i < slice; i++) top = out[i] > top ? out[i] : top;
-            const int64_t reach = int64_t(std::min(double(n), std::sqrt(double(top)) / w + 1));
-            const size_t first = size_t(std::max<int64_t>(0, y - reach));
-            const size_t last = std::min(n, size_t(y + reach + 1));
-            const auto from = std::lower_bound(lo, hi, base + first * slice);
-            const auto to = std::lower_bound(from, hi, base + last * slice);
-            bool used = false;
-            for (auto it = from; it != to; ++it) {
-                const int64_t p = int64_t((*it - base) / slice);
-                const float d = w * float(int(y <= p ? p + 1 - y : y - p));
-                if (d * d >= top) continue;
-                float& value = field[(*it - base) % slice];
-                value = std::min(value, d * d);
-                used = true;
-            }
-            if (!used) continue;
-
-            for (size_t side = dims - 1; side > axis; side--) {
-                const size_t len = shape[side];
-                const size_t step = strides[side];
-                const bool final_axis = side == axis + 1;
-                if (side < dims - 1) {
-                    // With few sources in reach, whole rows at a time are
-                    // faster than lower envelopes across them.
-                    const float ws = anisotropy[side];
-                    const int64_t span = int64_t(std::min(double(len), std::sqrt(double(top)) / ws + 1));
-                    lowest.assign(slice / step, inf);
-                    size_t sources = 0;
-                    for (size_t row = 0; row < lowest.size(); row++) {
-                        const float* from_row = field.data() + row * step;
-                        float low = inf;
-                        for (size_t k = 0; k < step; k++) low = from_row[k] < low ? from_row[k] : low;
-                        lowest[row] = low;
-                        sources += low < top;
-                    }
-                    if (double(sources) * double(std::min(int64_t(len), 2 * span + 1)) <= 32.0 * double(lowest.size())) {
-                        if (!final_axis) spread.assign(slice, inf);
-                        float* target = final_axis ? out : spread.data();
-                        for (size_t row = 0; row < lowest.size(); row++) {
-                            if (lowest[row] >= top) continue;
-                            const int64_t q = int64_t(row % len);
-                            const float* from_row = field.data() + row * step;
-                            const int64_t stop = std::min(int64_t(len), q + span + 1);
-                            for (int64_t x = std::max<int64_t>(0, q - span); x < stop; x++) {
-                                const float d = ws * float(int(x - q));
-                                const float add = d * d;
-                                if (lowest[row] + add >= top) continue;
-                                float* to_row = target + (int64_t(row) - q + x) * int64_t(step);
-                                for (size_t k = 0; k < step; k++) {
-                                    const float value = from_row[k] + add;
-                                    to_row[k] = value < to_row[k] ? value : to_row[k];
-                                }
-                            }
-                        }
-                        if (!final_axis) field.swap(spread);
-                        continue;
-                    }
-                }
-                f.resize(len);
-                line.resize(len);
-                for (size_t outer = 0; outer < slice; outer += len * step) {
-                    for (size_t inner = 0; inner < step; inner++) {
-                        const size_t start = outer + inner;
-                        positions.clear();
-                        for (size_t x = 0; x < len; x++) {
-                            f[x] = field[start + x * step];
-                            if (f[x] < top) positions.push_back(int64_t(x));
-                        }
-                        if (positions.empty()) continue;
-                        float* target = (final_axis ? out : field.data()) + start;
-                        for (size_t x = 0; x < len; x++) line[x] = target[x * step];
-                        lower_by_parabolas(f, positions, line, anisotropy[side], top, v, z);
-                        for (size_t x = 0; x < len; x++) target[x * step] = line[x];
-                    }
-                }
-            }
-            std::fill(field.begin(), field.end(), inf);
-        }
-    });
+    const size_t row = shape[dims - 1];
+    const size_t threads = compute_threads(size_t(std::max(parallel, 1)), dims == 1 ? 1 : std::max(total / row, row), dims == 1 ? row : std::min(total / row, row));
+    edtnd::edtsq(source, output, extents, anisotropy, int(dims), black_border,
+        [&](int64_t count, auto&& work) {
+            dispatch_parallel(threads, size_t(count), threads * ND_CHUNKS_PER_THREAD,
+                [&](size_t begin, size_t end) { work(int64_t(begin), int64_t(end)); });
+        });
 }
 
-//-----------------------------------------------------------------------------
-// Full EDT from Voxel Graph
-//-----------------------------------------------------------------------------
-
-// from_labels: the graph was built from labels, so no wall ends inside one.
-
+// Axis a joins a voxel to the next one with bit 2*(dims-1-a)+1; bit 0 = foreground.
 template <typename GRAPH_T>
 inline void edtsq_from_graph(
     const GRAPH_T* graph,
@@ -882,56 +303,9 @@ inline void edtsq_from_graph(
     const float* anisotropy,
     const size_t dims,
     const bool black_border,
-    const int parallel,
-    const bool from_labels = false
+    const int parallel
 ) {
-    if (dims == 0) return;
-
-    if (dims > EDT_MAX_DIMS) {
-        throw std::invalid_argument("EDT supports at most 32 dimensions");
-    }
-    // Compute total voxels and C-order strides (stack array sized EDT_MAX_DIMS)
-    size_t total = 1;
-    size_t strides[EDT_MAX_DIMS];
-    for (size_t d = dims; d-- > 0;) {
-        strides[d] = total;
-        total *= shape[d];
-    }
-    if (total == 0) return;
-
-    // Axis bit encoding: bit 0 = foreground; axis a -> bit (2*(dims-1-a)+1).
-    // For 2D: axis 0 -> bit 3, axis 1 -> bit 1
-    // For 3D: axis 0 -> bit 5, axis 1 -> bit 3, axis 2 -> bit 1
-
-    // Process axes innermost-to-outermost for cache efficiency.
-    // The innermost axis (axis = dims-1, stride=1) uses pass 0 (Rosenfeld-Pfaltz);
-    // all remaining axes use the parabolic envelope pass.
-
-    // Pass 0: innermost axis (always bit 1 in the graph encoding)
-    {
-        const size_t axis = dims - 1;
-        const GRAPH_T axis_bit = GRAPH_T(1) << 1;  // innermost axis: bit 1 of graph encoding
-        edt_pass0_from_graph_direct_parallel<GRAPH_T>(
-            graph, output,
-            shape, strides, dims, axis, axis_bit,
-            anisotropy[axis], black_border, parallel
-        );
-    }
-
-    // Parabolic passes: axes dims-2 down to 0
-    for (size_t axis = dims - 1; axis-- > 0;) {
-        const GRAPH_T axis_bit = GRAPH_T(1) << (2 * (dims - 1 - axis) + 1);
-        edt_pass_parabolic_from_graph_fused_parallel<GRAPH_T>(
-            graph, output,
-            shape, strides, dims, axis, axis_bit,
-            anisotropy[axis], black_border, parallel
-        );
-        if (!from_labels) {
-            spread_wall_ends<GRAPH_T>(
-                graph, output, shape, strides, dims, axis, anisotropy, parallel
-            );
-        }
-    }
+    edtsq_from_source(edtnd::Graph<GRAPH_T>{graph, 0}, output, shape, anisotropy, dims, black_border, parallel);
 }
 
 //-----------------------------------------------------------------------------
@@ -1106,27 +480,7 @@ inline void build_connectivity_graph(
         [&](size_t begin, size_t end) { process_dim0_range((int64_t)begin, (int64_t)end); });
 }
 
-//-----------------------------------------------------------------------------
-// Fused labels-to-EDT: Build graph internally, run EDT, free graph
-// This is more efficient than separate Python calls because:
-// 1. No Python/Cython overhead between build and EDT
-// 2. Graph memory is allocated and freed in C++ (faster)
-// 3. Thread pool is already warm from graph build
-//-----------------------------------------------------------------------------
-
-// Internal: allocate graph of type GRAPH_T, build connectivity, run EDT.
-// `total` (precomputed by caller) is passed to avoid recomputing for the allocation.
-template <typename T, typename GRAPH_T>
-inline void _edtsq_fused_typed(
-    const T* labels, float* output, const size_t* shape,
-    const float* anisotropy, const size_t dims,
-    const bool black_border, const int parallel, const size_t total
-) {
-    std::unique_ptr<GRAPH_T[]> graph(new GRAPH_T[total]);
-    build_connectivity_graph<T, GRAPH_T>(labels, graph.get(), shape, dims, parallel);
-    edtsq_from_graph<GRAPH_T>(graph.get(), output, shape, anisotropy, dims, black_border, parallel, /*from_labels=*/true);
-}
-
+// Distances from labels. No graph is built.
 template <typename T>
 inline void edtsq_from_labels_fused(
     const T* labels,
@@ -1137,23 +491,7 @@ inline void edtsq_from_labels_fused(
     const bool black_border,
     const int parallel
 ) {
-    if (dims == 0) return;
-    // Stack arrays in the typed implementation are sized [EDT_MAX_DIMS=32];
-    // beyond that the bit-encoded graph type (uint64 max) overflows too.
-    if (dims > EDT_MAX_DIMS) {
-        throw std::invalid_argument("EDT supports at most 32 dimensions");
-    }
-    size_t total = 1;
-    for (size_t d = 0; d < dims; d++) total *= shape[d];
-    if (total == 0) return;
-
-    // Graph type: smallest unsigned integer fitting 2*(dims-1)+1 bits.
-    // uint8 <=4D (max bit 7), uint16 <=8D (max bit 15),
-    // uint32 <=16D (max bit 31), uint64 <=32D (max bit 63).
-    if      (dims <=  4) _edtsq_fused_typed<T, uint8_t> (labels, output, shape, anisotropy, dims, black_border, parallel, total);
-    else if (dims <=  8) _edtsq_fused_typed<T, uint16_t>(labels, output, shape, anisotropy, dims, black_border, parallel, total);
-    else if (dims <= 16) _edtsq_fused_typed<T, uint32_t>(labels, output, shape, anisotropy, dims, black_border, parallel, total);
-    else                 _edtsq_fused_typed<T, uint64_t>(labels, output, shape, anisotropy, dims, black_border, parallel, total);
+    edtsq_from_source(edtnd::Labels<T>{labels, 0}, output, shape, anisotropy, dims, black_border, parallel);
 }
 
 //=============================================================================

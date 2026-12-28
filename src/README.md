@@ -1,6 +1,6 @@
 # EDT Implementation
 
-Euclidean Distance Transform using uint8 connectivity graphs.
+Euclidean Distance Transform of labels or connectivity graphs. The distances are computed in `edtnd.hpp`.
 
 
 ## Algorithm Overview
@@ -20,56 +20,27 @@ Pass 0:      [1][4][1][1][4]     (squared distance to boundary)
 
 Within a segment, distance grows quadratically from each end: 1, 4, 9, 16...
 
-### Passes 1+: Parabolic Envelope (Felzenszwalb)
+### Passes 1+: Combining Axes
 
-For each subsequent axis, we need to combine the previous distances with distances along the new axis. This is done efficiently using the "lower envelope of parabolas" algorithm.
+For each later axis, the new squared distance at `y` is the smaller of two values:
 
-**Intuition**: Each voxel's squared distance from Pass 0 defines a parabola centered at that voxel. The new distance at any position is the minimum across all parabolas - the "lower envelope".
+- the squared distance to the nearest boundary on this line
+- the minimum over all `q` on this line of `f[q] + (w * (y - q))^2`, where `f` is the previous result
 
-The algorithm:
-1. Build a stack of "winning" parabolas from left to right
-2. For each new parabola, pop any it dominates
-3. Scan right-to-left, evaluating the winning parabola at each position
+Several neighboring lines are solved together. Where distances are short, the minimum is searched directly, no farther than the largest distance still possible. Where they are long, it comes from the lower envelope of parabolas (Felzenszwalb & Huttenlocher). Both are exact.
 
-This runs in O(n) time per scanline.
+### Boundaries
 
-### Why Segments Matter
+A boundary between two labels is found by comparing neighbors. A graph stores the same information as bits, so it can also hold boundaries inside one label.
 
-The algorithm processes each *segment* (contiguous run of same-label voxels) independently. At segment boundaries, distance resets. This is what makes multi-label EDT work - label 1's distance field doesn't "leak" into label 2.
-
-## Graph-First Architecture
-
-Traditional EDT stores segment labels (uint32) at each voxel, requiring comparisons like `labels[i] != labels[i+1]` to detect boundaries.
-
-**New approach**: Pre-compute (or pass in) connectivity as a uint8 bitfield per voxel. Each bit indicates whether an edge exists to the next voxel along that axis.
-
-```
-Traditional:                    Graph-first:
-┌───────────────────────┐      ┌───────────────────────┐
-│ for each voxel:       │      │ for each voxel:       │
-│   if labels[i] !=     │  →   │   if !(graph[i] & 1)  │
-│      labels[i+1]      │      │      // boundary      │
-│      // boundary      │      │                       │
-└───────────────────────┘      └───────────────────────┘
-```
-
-**Benefits**:
-
-1. **Memory**: Graph (uint8 for 2D-4D, uint16 for 5D+) vs uint32 labels = 2-4x smaller internal storage
-2. **Bandwidth**: Reading 1-2 bytes vs 4 bytes per voxel
-3. **Simplicity**: Bit test vs label comparison
-4. **Flexibility**: Graph can encode arbitrary boundaries (voxel_graph API)
-
-The graph encodes: "can I continue my segment to the next voxel along this axis?"
-- Edge bit set (1): same segment, continue accumulating distance
-- Edge bit clear (0): boundary, reset distance computation
+Between labels, the voxel across the boundary has distance 0, so every later pass sees it. A wall inside a label has no such voxel. After each pass, the loose ends of its walls are therefore carried over to the axes already processed. A graph built from labels has no loose ends, so this costs little.
 
 ## API
 
 ```python
 import edt
 
-# Standard usage: labels → EDT (graph built internally in C++)
+# Standard usage: labels → EDT
 result = edt.edtsq(labels, parallel=8, black_border=True)
 
 # Or build graph explicitly (useful if computing EDT multiple times)
@@ -107,35 +78,12 @@ Note: Bit 0 is reserved for the foreground marker, so 4D is the maximum for uint
 
 ## Memory Usage
 
-Let N = number of voxels. The graph-first architecture minimizes peak
-working-set memory when the caller can release the labels array before
-the EDT runs.
+Let N = number of voxels.
 
-- Graph: 1N bytes (uint8) for 2D-4D, 2N bytes (uint16) for 5D+.
 - Output: 4N bytes (float32).
-- When building from labels: graph is allocated inside C++ and freed
-  before the call returns; only the output remains.
-
-| Input label dtype | Graph-first minimum peak | Label-segment peak |
-|---|---|---|
-| uint8  | 5N (1N graph + 4N output) | 5N (1N labels + 4N output) |
-| uint16 | 5N | 6N |
-| uint32 | 5N | 8N |
-
-**Caveat (`edtsq(labels)` fused path)**: the Python labels array remains
-held by the caller for the duration of the call, so the actual peak is
-the labels-array size plus the graph (1-2N) plus the output (4N) -- i.e.
-roughly (K + 5)N where K = label dtype bytes. To realize the minimum
-peak above, use the explicit two-step pattern:
-
-```python
-graph = edt.build_graph(labels, parallel=...)
-del labels  # release before EDT
-dist = edt.edtsq_graph(graph, parallel=...)
-```
-
-The label-segment approach does not benefit from this pattern because
-its algorithm requires the labels array throughout.
+- Labels are read directly. No graph or copy is made.
+- A graph takes 1N bytes (uint8) for 1D-4D and 2N bytes (uint16) for 5D-8D.
+- Each thread also uses a small buffer, about 200 values per voxel of the longest axis. Graphs with walls inside a label add a list of their loose ends and one slice of the image per thread.
 
 ### Voxel Graph Input
 
@@ -144,11 +92,11 @@ When using `voxel_graph` input, the bidirectional cc3d format is translated to t
 1. **Mask out negative direction bits** - voxel_graph uses 2 bits per axis (positive + negative); ND graph uses only forward edges
 2. **Add foreground marker** - bit 0 (0b00000001) is set for non-zero voxels
 
-This creates a temporary uint8 array (1N bytes), but avoids the grid doubling required by the legacy label-segment approach. Assuming 16-bit labels (2N memory allocation):
+This creates a temporary uint8 array (1N bytes), but avoids the grid doubling required by the legacy approach. Assuming 16-bit labels (2N memory allocation):
 
 **Peak memory for voxel_graph input**:
 
-| Component | Graph-first | Legacy 2D | Legacy 3D |
+| Component | This version | Legacy 2D | Legacy 3D |
 |-----------|-------------|-----------|-----------|
 | Input voxel_graph | 1N | 1N | 1N |
 | Translated ND graph | 1N | - | - |
@@ -160,17 +108,6 @@ This creates a temporary uint8 array (1N bytes), but avoids the grid doubling re
 | **Theoretical savings** | 1x | 3.8x | 7.2x |
 
 ## Implementation Details
-
-### Segment Detection
-
-Both graph-first and label-segment approaches use fused segment detection - boundaries are detected during the EDT passes rather than in a separate labeling step.
-
-The difference is how boundaries are detected:
-
-- **Graph-first**: Check edge bits (`if !(graph[i] & bit)`)
-- **Label-segment**: Compare adjacent labels (`if labels[i] != labels[i+1]`)
-
-The graph approach uses less memory bandwidth (1-2 bytes vs 4 bytes per voxel for uint32 labels).
 
 ### Threading
 

@@ -100,7 +100,7 @@ reverse the order of the dimension and anisotropy arguments (sx,sy,sz -> sz,sy,s
 
 ### Compiling
 
-You only need `src/edt.hpp` and `src/threadpool.h` for most purposes.
+You only need `src/edt.hpp`, `src/edtnd.hpp`, and `src/threadpool.h` for most purposes.
 
 ### C++ Examples
 
