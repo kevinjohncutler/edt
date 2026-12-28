@@ -13,6 +13,7 @@ Key methods:
   edt, edtsq
   edt1d,   edt2d,   edt3d,
   edt1dsq, edt2dsq, edt3dsq
+  expand_labels
 
 License: GNU 3.0
 
@@ -111,6 +112,13 @@ cdef extern from "edt_voxel_graph.hpp" namespace "pyedt":
     T* src, T* dest,
     int64_t voxels
   ) except +
+
+cdef extern from "edt_nd.hpp" namespace "pyedt::nd":
+  cdef void _expand_labels "pyedt::nd::expand_labels"[T, INDEX](
+    const T* labels, T* output, INDEX* index,
+    const int64_t* shape, const float* anisotropy, int dims,
+    native_bool black_border, int threads, native_bool reverse_index
+  ) except + nogil
 
 def nvl(val, default_val):
   if val is None:
@@ -308,6 +316,154 @@ def edtsq(
     return edt3dsq(data, anisotropy, black_border, parallel=parallel, voxel_graph=voxel_graph)
   else:
     raise TypeError("Multi-Label EDT library only supports up to 3 dimensions got {}.".format(dims))
+
+def _nd_anisotropy(anisotropy, int dims):
+  """One float32 voxel size per axis. Accepts None, a number, or a sequence."""
+  weights = np.asarray(nvl(anisotropy, 1.0), dtype=np.float64)
+  if weights.ndim == 0:
+    weights = np.full(dims, weights)
+  if weights.shape != (dims,):
+    raise ValueError(f"anisotropy must be one number or {dims} numbers. Got {anisotropy}")
+
+  # Distances are computed from squared float32 weights,
+  # which must neither overflow nor vanish.
+  limits = np.finfo(np.float32)
+  squares = np.square(np.clip(weights, 0, 1e30)) # nan stays nan
+  if not np.all((squares >= limits.tiny) & (squares <= limits.max)):
+    raise ValueError(f"anisotropy must be positive and its square must fit in float32. Got {anisotropy}")
+  return weights.astype(np.float32)
+
+cdef _expand_labels_typed(
+  NUMBER* labels, NUMBER* output, np.ndarray index,
+  int64_t[::1] shape, float[::1] anisotropy,
+  native_bool black_border, int parallel, native_bool reverse_index
+):
+  cdef int dims = shape.size
+  cdef void* index_ptr = NULL if index is None else np.PyArray_DATA(index)
+  # The largest index value is reserved to mean "no seed".
+  cdef native_bool wide = np.prod(shape, dtype=np.float64) >= 2.0 ** 32 - 1
+
+  if wide:
+    with nogil:
+      _expand_labels(
+        labels, output, <uint64_t*>index_ptr, 
+        &shape[0], &anisotropy[0], dims,
+        black_border, parallel, reverse_index
+      )
+  else:
+    with nogil:
+      _expand_labels(
+        labels, output, <uint32_t*>index_ptr, 
+        &shape[0], &anisotropy[0], dims,
+        black_border, parallel, reverse_index
+      )
+
+@cython.binding(True)
+def expand_labels(
+  data, anisotropy=None, native_bool black_border=False,
+  int parallel=1, native_bool return_features=False
+):
+  """
+  Gives every background (zero) voxel the label of the nearest 
+  labeled voxel. Works in any number of dimensions.
+
+  If several labeled voxels are equally near, the one that comes 
+  first in memory wins.
+
+  Supported Data Types:
+    (u)int8, (u)int16, (u)int32, (u)int64, 
+     float32, float64, and boolean
+
+  Required:
+    data: a numpy array with a supported data type.
+  Optional:
+    anisotropy: voxel size, as one number or one per axis (default: 1.0)
+    black_border: (boolean) if true, consider the edge of the
+      image to be surrounded by zeros: voxels at least as close to
+      the outside of the image as to a label stay zero.
+    parallel: number of threads to use, <= 0 sets to num cpu
+    return_features: (boolean) if true, also return the feature 
+      transform: for each voxel, the index of the nearest labeled 
+      voxel. Use np.unravel_index(features, data.shape) to get 
+      coordinates. If there are no labels, all indices are the
+      maximum value of their dtype.
+
+  Returns: labels, or (labels, features) 
+    labels: same shape, dtype, and memory order as data
+    features: uint32 (uint64 for images of 2^32 - 1 voxels or more)
+  """
+  data = np.asarray(data)
+  if data.ndim == 0:
+    raise ValueError("data must have at least one dimension.")
+  if not data.dtype.isnative:
+    data = data.astype(data.dtype.newbyteorder("="))
+  if not data.flags.c_contiguous and not data.flags.f_contiguous:
+    data = np.ascontiguousarray(data)
+
+  weights = _nd_anisotropy(anisotropy, data.ndim)
+  if parallel <= 0:
+    parallel = multiprocessing.cpu_count()
+
+  # An F order array is a C order array with its axes reversed.
+  cdef native_bool reverse = not data.flags.c_contiguous
+  order = "F" if reverse else "C"
+  shape = np.array(data.shape, dtype=np.int64)
+  if reverse:
+    shape = shape[::-1].copy()
+    weights = weights[::-1].copy()
+
+  cdef np.ndarray arr = data
+  cdef np.ndarray output = np.empty(data.shape, dtype=data.dtype, order=order)
+  cdef np.ndarray features = None
+  if return_features:
+    features = np.empty(
+      data.shape, order=order,
+      dtype=(np.uint64 if data.size >= 2 ** 32 - 1 else np.uint32), 
+    )
+
+  cdef void* src = np.PyArray_DATA(arr)
+  cdef void* dest = np.PyArray_DATA(output)
+
+  # Only equality with zero matters, so signed 
+  # integers and booleans can be read as unsigned.
+  if data.size == 0:
+    pass
+  elif data.dtype in (np.uint8, np.int8, bool):
+    _expand_labels_typed[uint8_t](
+      <uint8_t*>src, <uint8_t*>dest,
+      features, shape, weights, black_border, parallel, reverse
+    )
+  elif data.dtype in (np.uint16, np.int16):
+    _expand_labels_typed[uint16_t](
+      <uint16_t*>src, <uint16_t*>dest,
+      features, shape, weights, black_border, parallel, reverse
+    )
+  elif data.dtype in (np.uint32, np.int32):
+    _expand_labels_typed[uint32_t](
+      <uint32_t*>src, <uint32_t*>dest,
+      features, shape, weights, black_border, parallel, reverse
+    )
+  elif data.dtype in (np.uint64, np.int64):
+    _expand_labels_typed[uint64_t](
+      <uint64_t*>src, <uint64_t*>dest,
+      features, shape, weights, black_border, parallel, reverse
+    )
+  elif data.dtype == np.float32:
+    _expand_labels_typed[float](
+      <float*>src, <float*>dest,
+      features, shape, weights, black_border, parallel, reverse
+    )
+  elif data.dtype == np.float64:
+    _expand_labels_typed[double](
+      <double*>src, <double*>dest,
+      features, shape, weights, black_border, parallel, reverse
+    )
+  else:
+    raise TypeError(f"Data type not supported: {data.dtype}")
+
+  if return_features:
+    return output, features
+  return output
 
 def edt1d(data, anisotropy=1.0, native_bool black_border=False):
   result = edt1dsq(data, anisotropy, black_border)

@@ -903,3 +903,135 @@ def test_binary_field():
   assert np.isfinite(dt).all(), "edt returned all-inf"
 
 
+
+
+def brute_force_nearest(labels, anisotropy):
+  """Squared distance to the nearest nonzero voxel, by checking all of them."""
+  w = np.asarray(anisotropy, dtype=np.float64)
+  seeds = np.argwhere(labels) * w
+  voxels = np.indices(labels.shape).reshape(labels.ndim, -1).T * w
+  dist = ((voxels[:, None, :] - seeds[None, :, :]) ** 2).sum(axis=2)
+  return dist.min(axis=1).reshape(labels.shape)
+
+def border_distance_sq(shape, anisotropy):
+  dist = np.full(shape, np.inf)
+  for axis, (n, w) in enumerate(zip(shape, anisotropy)):
+    d = np.minimum(np.arange(n) + 1, n - np.arange(n)) * w
+    dist = np.minimum(dist, (d ** 2).reshape([-1 if a == axis else 1 for a in range(len(shape))]))
+  return dist
+
+def feature_distance_sq(features, anisotropy):
+  """Squared distance from each voxel to the voxel that features points at."""
+  coords = np.unravel_index(features, features.shape)
+  return sum(
+    ((c - i) * float(w)) ** 2 
+    for c, i, w in zip(coords, np.indices(features.shape), anisotropy)
+  )
+
+@pytest.mark.parametrize("order", ("C", "F"))
+@pytest.mark.parametrize("parallel", (1, 3))
+@pytest.mark.parametrize("shape", (
+  (1,), (50,), (1, 1), (1, 40), (40, 1), (37, 45), (150, 40), 
+  (13, 17, 11), (4, 60, 35), (5, 6, 7, 8), (3, 4, 2, 5, 3), (2,) * 9,
+))
+def test_expand_labels(shape, parallel, order):
+  rng = np.random.default_rng(len(shape) * 1000 + shape[0])
+  for num_seeds in (1, 2, 5, 60):
+    for aniso in (np.ones(len(shape)), rng.choice([0.3, 1, 2, 7.5], size=len(shape))):
+      labels = np.zeros(shape, dtype=np.uint16)
+      labels.flat[rng.integers(labels.size, size=num_seeds)] = rng.integers(1, 2**16, size=num_seeds)
+      original = labels.copy()
+      labels = np.array(labels, order=order)
+
+      expected = brute_force_nearest(labels, aniso)
+      res, features = edt.expand_labels(
+        labels, anisotropy=aniso, parallel=parallel, return_features=True
+      )
+      assert np.array_equal(labels, original)
+      assert res.dtype == labels.dtype and res.shape == labels.shape
+      assert np.array_equal(res, labels[np.unravel_index(features, shape)])
+      assert np.all(res != 0)
+      assert np.allclose(feature_distance_sq(features, aniso), expected, rtol=1e-5)
+      assert np.array_equal(res, edt.expand_labels(labels, aniso, parallel=parallel))
+
+      border = border_distance_sq(shape, aniso)
+      bordered = edt.expand_labels(labels, aniso, black_border=True, parallel=parallel)
+      inside, outside = expected < border * 0.9999, expected > border * 1.0001
+      assert np.array_equal(bordered[inside], res[inside])
+      assert np.all(bordered[outside] == 0)
+
+def test_expand_labels_large():
+  # Large enough to use threads and both of the algorithms for a line.
+  rng = np.random.default_rng(0)
+  for num_seeds in (3, 200, 50000):
+    labels = np.zeros((300, 200, 40), dtype=np.uint32)
+    labels.flat[rng.choice(labels.size, num_seeds, replace=False)] = np.arange(1, num_seeds + 1)
+    aniso = (1.0, 2.5, 6.0)
+    expected = ndimage.distance_transform_edt(labels == 0, sampling=aniso)
+    res, features = edt.expand_labels(labels, aniso, return_features=True)
+    assert np.allclose(np.sqrt(feature_distance_sq(features, aniso)), expected, rtol=1e-5)
+    for parallel in (2, 7, 0):
+      other, other_features = edt.expand_labels(labels, aniso, parallel=parallel, return_features=True)
+      assert np.array_equal(res, other)
+      assert np.array_equal(features, other_features)
+
+def test_expand_labels_ties():
+  # the voxel in the middle goes to the label that is first in memory
+  assert edt.expand_labels(np.array([7, 0, 3])).tolist() == [7, 7, 3]
+  assert edt.expand_labels(np.array([7, 0, 0, 3])).tolist() == [7, 7, 3, 3]
+  assert edt.expand_labels(np.array([[7], [0], [3]])).ravel().tolist() == [7, 7, 3]
+  # black border: a tie with the border stays zero
+  assert edt.expand_labels(np.array([0, 7, 0, 0]), black_border=True).tolist() == [0, 7, 7, 0]
+  assert edt.expand_labels(np.array([0, 0, 0, 7, 0, 0]), black_border=True).tolist() == [0, 0, 7, 7, 7, 0]
+
+@pytest.mark.parametrize("dtype", INTEGER_TYPES + [np.float32, np.float64, bool, ">i4"])
+def test_expand_labels_dtypes(dtype):
+  labels = np.zeros((9, 8), dtype=dtype)
+  labels[2, 1] = 1
+  labels[7, 7] = 100
+  if labels.dtype.kind == "i":
+    labels[7, 7] = -5
+  if labels.dtype.itemsize == 8 and labels.dtype.kind == "u":
+    labels[7, 7] = 2**64 - 1
+  res = edt.expand_labels(labels)
+  assert res.dtype == np.dtype(dtype).newbyteorder("=")
+  assert res[0, 0] == labels[2, 1] and res[8, 7] == labels[7, 7]
+  assert set(np.unique(res)) == set(np.unique(labels[labels != 0]))
+
+def test_expand_labels_edge_cases():
+  assert edt.expand_labels(np.zeros((0, 5), dtype=np.uint8)).shape == (0, 5)
+
+  empty = np.zeros((6, 7), dtype=np.int32)
+  res, features = edt.expand_labels(empty, return_features=True)
+  assert np.all(res == 0) and np.all(features == 2**32 - 1)
+
+  labels = np.zeros((40, 40), dtype=np.uint8)
+  labels[10, 30] = 3
+  labels[36, 2] = 4
+  strided = labels[::2, ::2]
+  assert np.array_equal(edt.expand_labels(strided), edt.expand_labels(strided.copy()))
+  read_only = labels.copy()
+  read_only.setflags(write=False)
+  assert np.array_equal(edt.expand_labels(read_only), edt.expand_labels(labels))
+  assert np.array_equal(
+    edt.expand_labels(labels, anisotropy=2), edt.expand_labels(labels, anisotropy=(2, 2))
+  )
+
+  for bad in (0, -1, np.nan, np.inf, 1e-30, 1e30, (1, 2, 3), (1,), (1, 0)):
+    with pytest.raises(ValueError):
+      edt.expand_labels(labels, anisotropy=bad)
+  with pytest.raises(ValueError):
+    edt.expand_labels(np.uint8(1))
+  with pytest.raises(TypeError):
+    edt.expand_labels(labels.astype(complex))
+
+def test_expand_labels_concurrent_calls():
+  from concurrent.futures import ThreadPoolExecutor
+  rng = np.random.default_rng(3)
+  images = [ rng.integers(0, 500, size=(200, 210)) for _ in range(4) ]
+  images = [ np.where(img < 5, img, 0) for img in images ]
+  expected = [ edt.expand_labels(img) for img in images ]
+  with ThreadPoolExecutor(4) as pool:
+    results = list(pool.map(lambda img: edt.expand_labels(img, parallel=3), images * 10))
+  for i, res in enumerate(results):
+    assert np.array_equal(res, expected[i % 4])

@@ -1,5 +1,6 @@
 include src/edt.hpp
 include src/edt_voxel_graph.hpp
+include src/edt_nd.hpp
 include src/threadpool.h
 include src/edt.pyx
 include COPYING

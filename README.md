@@ -67,6 +67,13 @@ dt = edt.edt(
 # signed distance function (0 is considered background)
 sdf = edt.sdf(...) # same arguments as edt
 
+# Give every background voxel the label of the nearest labeled voxel. 
+# Works in any number of dimensions.
+expanded = edt.expand_labels(labels, anisotropy=(6, 6, 30), parallel=4)
+# Also get the index of that nearest voxel (the feature transform).
+expanded, features = edt.expand_labels(labels, return_features=True)
+coordinates = np.unravel_index(features, labels.shape)
+
 # You can extract individual components of the distance transform
 # in sequence rapidly using this technique. A random image may be slow
 # as this uses "runs" of voxels to address only parts of the image at a time.
