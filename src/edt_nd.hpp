@@ -1250,6 +1250,16 @@ void edtsq(
   }
 }
 
+// Distances between labels.
+template <typename T>
+void edtsq_labels(
+  const T* labels, float* distsq,
+  const int64_t* shape, const float* anisotropy, const int dims,
+  const bool black_border, const int threads
+) {
+  edtsq(LabelSource<T>{labels, 1}, distsq, shape, anisotropy, dims, black_border, threads);
+}
+
 // Distances in a graph, with walls 1 or 0.5 voxels away.
 template <typename T, typename GRAPH_TYPE>
 void edtsq_graph(

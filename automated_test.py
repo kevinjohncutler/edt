@@ -1190,3 +1190,64 @@ def test_edt_random_labels():
         expected[mask] = ndimage.distance_transform_edt(mask, sampling=aniso)[mask]
       for parallel in (1, 3):
         assert np.allclose(edt.edt(labels, aniso, parallel=parallel), expected, rtol=1e-5)
+
+@pytest.mark.parametrize("order", ("C", "F"))
+@pytest.mark.parametrize("black_border", (False, True))
+@pytest.mark.parametrize("shape", ((9, 8, 7, 6), (40, 3, 5, 30), (4, 5, 3, 4, 5), (3, 2, 3, 2, 3, 2, 3)))
+def test_nd(shape, black_border, order):
+  rng = np.random.default_rng(len(shape))
+  aniso = tuple(rng.choice([0.5, 1, 3], size=len(shape)))
+  for density in (0.3, 0.97):
+    labels = np.array(rng.random(shape) < density, order=order) * np.uint32(3)
+    padded = np.pad(labels, 1) if black_border else labels
+    expected = ndimage.distance_transform_edt(padded, sampling=aniso)
+    if black_border:
+      expected = expected[(slice(1, -1),) * len(shape)]
+    for dtype in (np.uint8, np.int64, np.float32, bool):
+      res = edt.edt(labels.astype(dtype), aniso, black_border, parallel=2)
+      assert res.dtype == np.float32
+      assert np.allclose(res, expected, rtol=1e-5)
+
+    graph = np.full(shape, 2 ** (2 * len(shape)) - 1, dtype=np.uint32, order=order)
+    if order == "C":
+      for axis in range(len(shape)):
+        graph[rng.random(shape) < 0.02] &= ~np.uint32(1 << 2 * axis)
+      references = { 1: edt_by_brute_force(labels, graph, aniso, black_border) }
+      if labels.size < 3000:
+        references[0.5] = edt_by_doubling(labels, graph, aniso, black_border)
+    else:
+      references = {
+        d: edt.edt(labels.T, aniso[::-1], black_border, voxel_graph=graph.T, wall_distance=d).T
+        for d in (0.5, 1)
+      }
+    for wall_distance, expected in references.items():
+      res = edt.edt(
+        labels, aniso, black_border, parallel=2, voxel_graph=graph, wall_distance=wall_distance
+      )
+      assert np.allclose(res, expected, rtol=1e-5)
+
+def test_nd_matches_lower_dimensions():
+  rng = np.random.default_rng(1)
+  labels = rng.integers(0, 4, size=(10, 12, 9)).repeat(3, axis=0).repeat(4, axis=1)
+  expected = edt.edt(labels, (1, 2, 3))
+  assert np.array_equal(edt.edt(labels[None], (5, 1, 2, 3))[0], expected)
+  assert np.array_equal(edt.edt(labels[..., None], (1, 2, 3, 5))[..., 0], expected)
+  assert np.array_equal(edt.sdf(labels[None], (5, 1, 2, 3))[0], edt.sdf(labels, (1, 2, 3)))
+
+def test_32_dimensions():
+  shape = (1,) * 29 + (5, 1, 7)
+  labels = np.ones(shape, dtype=np.uint8)
+  labels[(0,) * 32] = 0
+  expected = edt.edt(labels.reshape(5, 7))
+  assert np.array_equal(edt.edt(labels).reshape(5, 7), expected)
+  graph = np.full(shape, 2**64 - 1, dtype=np.uint64)
+  assert np.array_equal(edt.edt(labels, voxel_graph=graph).reshape(5, 7), expected)
+
+def test_nd_errors():
+  labels = np.ones((2,) * 5, dtype=np.uint8)
+  with pytest.raises(TypeError): # needs 10 bits
+    edt.edt(labels, voxel_graph=labels)
+  with pytest.raises(ValueError):
+    edt.edt(labels, voxel_graph=np.ones((2,) * 4 + (3,), dtype=np.uint16))
+  with pytest.raises(ValueError):
+    edt.edt(labels, anisotropy=(1, 2, 3))

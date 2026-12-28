@@ -5,7 +5,7 @@ Transform library by William Silversmith based on the
 algorithms of Meijister et al (2002) Felzenzwalb et al. (2012) 
 and Saito et al. (1994).
 
-Given a 1d, 2d, or 3d volume of labels, compute the Euclidean
+Given an N-dimensional volume of labels, compute the Euclidean
 Distance Transform such that label boundaries are marked as
 distance 1 and 0 is always 0.
 
@@ -122,6 +122,17 @@ cdef extern from "edt_nd.hpp" namespace "pyedt::nd":
     native_bool black_border, int threads, native_bool reverse_index
   ) except + nogil
 
+  cdef void _edtsq_labels "pyedt::nd::edtsq_labels"[T](
+    const T* labels, float* distsq,
+    const int64_t* shape, const float* anisotropy, int dims,
+    native_bool black_border, int threads
+  ) except + nogil
+  cdef void _edtsq_graph "pyedt::nd::edtsq_graph"[T, GRAPH_TYPE](
+    const T* labels, const GRAPH_TYPE* graph, float* distsq,
+    const int64_t* shape, const float* anisotropy, int dims,
+    native_bool black_border, int threads, float wall_distance
+  ) except + nogil
+
 def nvl(val, default_val):
   if val is None:
     return default_val
@@ -135,7 +146,7 @@ def sdf(
 ):
   """
   Computes the anisotropic Signed Distance Function (SDF) using the Euclidean
-  Distance Transform (EDT) of up to 3D numpy arrays. The SDF is the same as the
+  Distance Transform (EDT) of N-dimensional numpy arrays. The SDF is the same as the
   EDT except that the background (zero) color is also processed and assigned a 
   negative distance.
 
@@ -144,15 +155,16 @@ def sdf(
      float32, float64, and boolean
 
   Required:
-    data: a 1d, 2d, or 3d numpy array with a supported data type.
+    data: a numpy array with a supported data type.
   Optional:
     anisotropy:
       1D: scalar (default: 1.0)
       2D: (x, y) (default: (1.0, 1.0) )
       3D: (x, y, z) (default: (1.0, 1.0, 1.0) )
+      4D and up: one number, or one per axis (default: 1.0)
     black_border: (boolean) if true, consider the edge of the
       image to be surrounded by zeros.
-    parallel: number of threads to use (only applies to 2D and 3D)
+    parallel: number of threads to use (does not apply to 1D)
     order: no longer functional, for backwards compatibility
     voxel_graph, wall_distance: see edt
   Returns: SDF of data
@@ -180,7 +192,7 @@ def sdfsq(
   sdfsq(data, anisotropy=None, black_border=False, order="K", parallel=1)
 
   Computes the squared anisotropic Signed Distance Function (SDF) using the Euclidean
-  Distance Transform (EDT) of up to 3D numpy arrays. The SDF is the same as the
+  Distance Transform (EDT) of N-dimensional numpy arrays. The SDF is the same as the
   EDT except that the background (zero) color is also processed and assigned a 
   negative distance.
 
@@ -193,15 +205,16 @@ def sdfsq(
      float32, float64, and boolean
 
   Required:
-    data: a 1d, 2d, or 3d numpy array with a supported data type.
+    data: a numpy array with a supported data type.
   Optional:
     anisotropy:
       1D: scalar (default: 1.0)
       2D: (x, y) (default: (1.0, 1.0) )
       3D: (x, y, z) (default: (1.0, 1.0, 1.0) )
+      4D and up: one number, or one per axis (default: 1.0)
     black_border: (boolean) if true, consider the edge of the
       image to be surrounded by zeros.
-    parallel: number of threads to use (only applies to 2D and 3D)
+    parallel: number of threads to use (does not apply to 1D)
     voxel_graph, wall_distance: see edt
 
   Returns: squared SDF of data
@@ -224,7 +237,7 @@ def edt(
   float wall_distance=1.0
 ):
   """
-  Computes the anisotropic Euclidean Distance Transform (EDT) of 1D, 2D, or 3D numpy arrays.
+  Computes the anisotropic Euclidean Distance Transform (EDT) of N-dimensional numpy arrays.
 
   data is assumed to be memory contiguous in either C (XYZ) or Fortran (ZYX) order. 
   The algorithm works both ways, however you'll want to reverse the order of the
@@ -235,15 +248,16 @@ def edt(
      float32, float64, and boolean
 
   Required:
-    data: a 1d, 2d, or 3d numpy array with a supported data type.
+    data: a numpy array with a supported data type.
   Optional:
     anisotropy:
       1D: scalar (default: 1.0)
       2D: (x, y) (default: (1.0, 1.0) )
       3D: (x, y, z) (default: (1.0, 1.0, 1.0) )
+      4D and up: one number, or one per axis (default: 1.0)
     black_border: (boolean) if true, consider the edge of the
       image to be surrounded by zeros.
-    parallel: number of threads to use (only applies to 2D and 3D)
+    parallel: number of threads to use (does not apply to 1D)
     voxel_graph: A numpy array where each voxel contains a  bitfield that 
       represents a directed graph of the allowed directions for transit 
       between voxels. If a connection is allowed, the respective direction 
@@ -251,6 +265,11 @@ def edt(
 
       See https://github.com/seung-lab/connected-components-3d/blob/master/cc3d.pyx#L743-L783
       for details.
+
+      The lowest bit is the positive direction of the fastest
+      changing axis, followed by its negative direction, then the
+      next axis, and so on. The data type needs at least two bits
+      per dimension, so up to 32 dimensions are possible.
     order: no longer functional, for backwards compatibility
     wall_distance: distance to a direction that voxel_graph does not
       allow, in voxels. 1 (default) is the distance to the voxel on the other
@@ -273,7 +292,7 @@ def edtsq(
   float wall_distance=1.0
 ):
   """
-  Computes the squared anisotropic Euclidean Distance Transform (EDT) of 1D, 2D, or 3D numpy arrays.
+  Computes the squared anisotropic Euclidean Distance Transform (EDT) of N-dimensional numpy arrays.
 
   Squaring allows for omitting an sqrt operation, so may be faster if your use case allows for it.
 
@@ -286,15 +305,16 @@ def edtsq(
      float32, float64, and boolean
 
   Required:
-    data: a 1d, 2d, or 3d numpy array with a supported data type.
+    data: a numpy array with a supported data type.
   Optional:
     anisotropy:
       1D: scalar (default: 1.0)
       2D: (x, y) (default: (1.0, 1.0) )
       3D: (x, y, z) (default: (1.0, 1.0, 1.0) )
+      4D and up: one number, or one per axis (default: 1.0)
     black_border: (boolean) if true, consider the edge of the
       image to be surrounded by zeros.
-    parallel: number of threads to use (only applies to 2D and 3D)
+    parallel: number of threads to use (does not apply to 1D)
     order: no longer functional, for backwards compatibility
     voxel_graph, wall_distance: see edt
 
@@ -315,8 +335,8 @@ def edtsq(
   if parallel <= 0:
     parallel = multiprocessing.cpu_count()
 
-  if voxel_graph is not None and dims not in (2,3):
-    raise TypeError("Voxel connectivity graph is only supported for 2D and 3D. Got {}.".format(dims))
+  if voxel_graph is not None and dims < 2:
+    raise TypeError("Voxel connectivity graph is only supported for 2D and up. Got {}.".format(dims))
 
   if wall_distance not in (0.5, 1.0):
     raise ValueError(f"wall_distance must be 1 or 0.5. Got {wall_distance}")
@@ -337,7 +357,7 @@ def edtsq(
     anisotropy = nvl(anisotropy, (1.0, 1.0, 1.0))
     return edt3dsq(data, anisotropy, black_border, parallel, voxel_graph, wall_distance)
   else:
-    raise TypeError("Multi-Label EDT library only supports up to 3 dimensions got {}.".format(dims))
+    return _edtsq_nd(data, anisotropy, black_border, parallel, voxel_graph, wall_distance)
 
 def _nd_anisotropy(anisotropy, int dims):
   """One float32 voxel size per axis. Accepts None, a number, or a sequence."""
@@ -539,6 +559,92 @@ def _nearest_label(
     raise TypeError(f"Data type not supported: {data.dtype}")
 
   return output, features, distances
+
+cdef _edtsq_labels_typed(
+  NUMBER* labels, float* distsq,
+  int64_t[::1] shape, float[::1] anisotropy,
+  native_bool black_border, int parallel
+):
+  cdef int dims = shape.size
+  with nogil:
+    _edtsq_labels(
+      labels, distsq, &shape[0], &anisotropy[0], dims, black_border, parallel
+    )
+
+cdef _edtsq_graph_typed(
+  uint8_t* foreground, UINT* graph, float* distsq,
+  int64_t[::1] shape, float[::1] anisotropy,
+  native_bool black_border, int parallel, float wall_distance
+):
+  cdef int dims = shape.size
+  with nogil:
+    _edtsq_graph(
+      foreground, graph, distsq,
+      &shape[0], &anisotropy[0], dims, black_border, parallel, wall_distance
+    )
+
+def _edtsq_nd(
+  data, anisotropy, native_bool black_border, int parallel,
+  voxel_graph, float wall_distance
+):
+  """edtsq for any number of dimensions. data must be contiguous."""
+  weights = _nd_anisotropy(anisotropy, data.ndim)
+  shape = np.array(data.shape, dtype=np.int64)
+  order = "C"
+  if data.flags.f_contiguous:
+    # An F order array is a C order array with its axes reversed.
+    shape = shape[::-1].copy()
+    weights = weights[::-1].copy()
+    order = "F"
+
+  cdef np.ndarray output = np.zeros(data.shape, dtype=np.float32, order=order)
+  cdef float* dest = <float*>np.PyArray_DATA(output)
+  cdef np.ndarray arr = data
+  cdef np.ndarray graph
+  cdef void* src
+  cdef void* edges
+
+  if voxel_graph is not None:
+    if voxel_graph.shape != data.shape:
+      raise ValueError(
+        f"voxel_graph must have the same shape as data. Got {voxel_graph.shape} and {data.shape}"
+      )
+    if voxel_graph.dtype.kind not in "iu" or voxel_graph.dtype.itemsize * 8 < 2 * data.ndim:
+      raise TypeError(
+        f"voxel_graph must be an integer type with at least {2 * data.ndim} bits "
+        f"for {data.ndim} dimensions. Got {voxel_graph.dtype}"
+      )
+    arr = (data != 0).view(np.uint8)
+    graph = voxel_graph
+    src = np.PyArray_DATA(arr)
+    edges = np.PyArray_DATA(graph)
+    if graph.dtype.itemsize == 1:
+      _edtsq_graph_typed[uint8_t](<uint8_t*>src, <uint8_t*>edges, dest, shape, weights, black_border, parallel, wall_distance)
+    elif graph.dtype.itemsize == 2:
+      _edtsq_graph_typed[uint16_t](<uint8_t*>src, <uint16_t*>edges, dest, shape, weights, black_border, parallel, wall_distance)
+    elif graph.dtype.itemsize == 4:
+      _edtsq_graph_typed[uint32_t](<uint8_t*>src, <uint32_t*>edges, dest, shape, weights, black_border, parallel, wall_distance)
+    else:
+      _edtsq_graph_typed[uint64_t](<uint8_t*>src, <uint64_t*>edges, dest, shape, weights, black_border, parallel, wall_distance)
+    return output
+
+  src = np.PyArray_DATA(arr)
+  if data.dtype in (np.uint8, np.int8, bool):
+    _edtsq_labels_typed[uint8_t](<uint8_t*>src, dest, shape, weights, black_border, parallel)
+  elif data.dtype in (np.uint16, np.int16):
+    _edtsq_labels_typed[uint16_t](<uint16_t*>src, dest, shape, weights, black_border, parallel)
+  elif data.dtype in (np.uint32, np.int32):
+    _edtsq_labels_typed[uint32_t](<uint32_t*>src, dest, shape, weights, black_border, parallel)
+  elif data.dtype in (np.uint64, np.int64):
+    _edtsq_labels_typed[uint64_t](<uint64_t*>src, dest, shape, weights, black_border, parallel)
+  elif data.dtype == np.float32:
+    _edtsq_labels_typed[float](<float*>src, dest, shape, weights, black_border, parallel)
+  elif data.dtype == np.float64:
+    _edtsq_labels_typed[double](<double*>src, dest, shape, weights, black_border, parallel)
+  else:
+    raise TypeError(f"Data type not supported: {data.dtype}")
+
+  return output
 
 def edt1d(data, anisotropy=1.0, native_bool black_border=False):
   result = edt1dsq(data, anisotropy, black_border)
