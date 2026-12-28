@@ -479,16 +479,17 @@ void reverse_index_order(
   });
 }
 
-/* Expands labels into the background.
+/* Expands labels into the background. Each output is optional (may be NULL).
  *
- * output: same size as labels
- * index: optional (may be NULL), receives the index of each voxel's seed
+ * output: receives the expanded labels
+ * index: receives the index of each voxel's seed
+ * distance: receives the distance to each voxel's seed
  * reverse_index: labels is an F order array described by its reversed shape,
  *    so return indices that are row-major in its original shape.
  */
 template <typename T, typename INDEX>
 void expand_labels(
-  const T* labels, T* output, INDEX* index,
+  const T* labels, T* output, INDEX* index, float* distance,
   const int64_t* shape, const float* anisotropy, const int dims,
   const bool black_border, const int threads, const bool reverse_index
 ) {
@@ -499,16 +500,29 @@ void expand_labels(
     index_buffer.reset(new INDEX[voxels]);
     index = index_buffer.get();
   }
-  std::unique_ptr<float[]> distsq(new float[voxels]);
+  std::unique_ptr<float[]> distance_buffer;
+  if (distance == NULL) {
+    distance_buffer.reset(new float[voxels]);
+    distance = distance_buffer.get();
+  }
 
   Parallel parallel(threads, voxels);
-  nearest(labels, index, distsq.get(), shape, anisotropy, dims, parallel);
-  take_labels(
-    labels, index, distsq.get(), output,
-    shape, anisotropy, dims, black_border, parallel
-  );
+  nearest(labels, index, distance, shape, anisotropy, dims, parallel);
+  if (output != NULL) {
+    take_labels(
+      labels, index, distance, output,
+      shape, anisotropy, dims, black_border, parallel
+    );
+  }
   if (reverse_index && !index_buffer) {
     reverse_index_order(index, shape, dims, parallel);
+  }
+  if (!distance_buffer) {
+    parallel(voxels, [&](const int64_t begin, const int64_t end) {
+      for (int64_t i = begin; i < end; i++) {
+        distance[i] = std::sqrt(distance[i]);
+      }
+    });
   }
 }
 

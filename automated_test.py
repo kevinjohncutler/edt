@@ -1035,3 +1035,27 @@ def test_expand_labels_concurrent_calls():
     results = list(pool.map(lambda img: edt.expand_labels(img, parallel=3), images * 10))
   for i, res in enumerate(results):
     assert np.array_equal(res, expected[i % 4])
+
+@pytest.mark.parametrize("order", ("C", "F"))
+@pytest.mark.parametrize("parallel", (1, 3))
+def test_feature_transform(parallel, order):
+  rng = np.random.default_rng(5)
+  for shape in ((30,), (90, 70), (30, 21, 12), (5, 6, 7, 8)):
+    aniso = rng.choice([0.3, 1, 2, 7.5], size=len(shape))
+    labels = np.array(rng.random(shape) < 0.02, order=order)
+    labels.flat[3] = True
+    features, distances = edt.feature_transform(
+      labels, aniso, parallel=parallel, return_distances=True
+    )
+    assert np.all(labels[np.unravel_index(features, shape)])
+    expected = np.sqrt(brute_force_nearest(labels, aniso))
+    assert np.allclose(distances, expected, rtol=1e-5)
+    assert np.allclose(np.sqrt(feature_distance_sq(features, aniso)), expected, rtol=1e-5)
+    assert np.array_equal(features, edt.feature_transform(labels, aniso, parallel=parallel))
+    _, expected_features = edt.expand_labels(labels, aniso, return_features=True)
+    assert np.array_equal(features, expected_features)
+
+def test_feature_transform_empty():
+  features, distances = edt.feature_transform(np.zeros((4, 5)), return_distances=True)
+  assert np.all(features == 2**32 - 1) and np.all(np.isinf(distances))
+  assert edt.feature_transform(np.zeros((0, 5))).shape == (0, 5)

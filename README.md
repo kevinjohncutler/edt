@@ -73,6 +73,8 @@ expanded = edt.expand_labels(labels, anisotropy=(6, 6, 30), parallel=4)
 # Also get the index of that nearest voxel (the feature transform).
 expanded, features = edt.expand_labels(labels, return_features=True)
 coordinates = np.unravel_index(features, labels.shape)
+# Or only the feature transform, optionally with the distance to that voxel.
+features, distances = edt.feature_transform(labels, return_distances=True)
 
 # You can extract individual components of the distance transform
 # in sequence rapidly using this technique. A random image may be slow

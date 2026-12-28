@@ -13,7 +13,7 @@ Key methods:
   edt, edtsq
   edt1d,   edt2d,   edt3d,
   edt1dsq, edt2dsq, edt3dsq
-  expand_labels
+  expand_labels, feature_transform
 
 License: GNU 3.0
 
@@ -115,7 +115,7 @@ cdef extern from "edt_voxel_graph.hpp" namespace "pyedt":
 
 cdef extern from "edt_nd.hpp" namespace "pyedt::nd":
   cdef void _expand_labels "pyedt::nd::expand_labels"[T, INDEX](
-    const T* labels, T* output, INDEX* index,
+    const T* labels, T* output, INDEX* index, float* distance,
     const int64_t* shape, const float* anisotropy, int dims,
     native_bool black_border, int threads, native_bool reverse_index
   ) except + nogil
@@ -334,7 +334,7 @@ def _nd_anisotropy(anisotropy, int dims):
   return weights.astype(np.float32)
 
 cdef _expand_labels_typed(
-  NUMBER* labels, NUMBER* output, np.ndarray index,
+  NUMBER* labels, NUMBER* output, np.ndarray index, float* distance,
   int64_t[::1] shape, float[::1] anisotropy,
   native_bool black_border, int parallel, native_bool reverse_index
 ):
@@ -346,14 +346,14 @@ cdef _expand_labels_typed(
   if wide:
     with nogil:
       _expand_labels(
-        labels, output, <uint64_t*>index_ptr, 
+        labels, output, <uint64_t*>index_ptr, distance,
         &shape[0], &anisotropy[0], dims,
         black_border, parallel, reverse_index
       )
   else:
     with nogil:
       _expand_labels(
-        labels, output, <uint32_t*>index_ptr, 
+        labels, output, <uint32_t*>index_ptr, distance,
         &shape[0], &anisotropy[0], dims,
         black_border, parallel, reverse_index
       )
@@ -392,6 +392,53 @@ def expand_labels(
     labels: same shape, dtype, and memory order as data
     features: uint32 (uint64 for images of 2^32 - 1 voxels or more)
   """
+  labels, features, _ = _nearest_label(
+    data, anisotropy, black_border, parallel, 
+    True, return_features, False
+  )
+  if return_features:
+    return labels, features
+  return labels
+
+@cython.binding(True)
+def feature_transform(
+  data, anisotropy=None, int parallel=1, native_bool return_distances=False
+):
+  """
+  Finds the nearest nonzero voxel of each voxel. Works in any 
+  number of dimensions. 
+
+  If several are equally near, the one that comes first in memory wins.
+
+  Required:
+    data: a numpy array with a data type supported by expand_labels.
+  Optional:
+    anisotropy: voxel size, as one number or one per axis (default: 1.0)
+    parallel: number of threads to use, <= 0 sets to num cpu
+    return_distances: (boolean) if true, also return the distance
+      to the nearest nonzero voxel.
+
+  Returns: features, or (features, distances)
+    features: index of the nearest nonzero voxel. uint32 (uint64 for 
+      images of 2^32 - 1 voxels or more). np.unravel_index(features, 
+      data.shape) gives coordinates. If data is all zero, all 
+      indices are the maximum value of their dtype.
+    distances: float32, infinite if data is all zero
+  """
+  _, features, distances = _nearest_label(
+    data, anisotropy, False, parallel, 
+    False, True, return_distances
+  )
+  if return_distances:
+    return features, distances
+  return features
+
+def _nearest_label(
+  data, anisotropy, native_bool black_border, int parallel,
+  native_bool return_labels, native_bool return_features, 
+  native_bool return_distances
+):
+  """Computes the requested outputs of expand_labels and feature_transform."""
   data = np.asarray(data)
   if data.ndim == 0:
     raise ValueError("data must have at least one dimension.")
@@ -413,8 +460,13 @@ def expand_labels(
     weights = weights[::-1].copy()
 
   cdef np.ndarray arr = data
-  cdef np.ndarray output = np.empty(data.shape, dtype=data.dtype, order=order)
+  cdef np.ndarray output = None
   cdef np.ndarray features = None
+  cdef np.ndarray distances = None
+  if return_labels:
+    output = np.empty(data.shape, dtype=data.dtype, order=order)
+  if return_distances:
+    distances = np.empty(data.shape, dtype=np.float32, order=order)
   if return_features:
     features = np.empty(
       data.shape, order=order,
@@ -422,7 +474,10 @@ def expand_labels(
     )
 
   cdef void* src = np.PyArray_DATA(arr)
-  cdef void* dest = np.PyArray_DATA(output)
+  cdef void* dest = NULL if output is None else np.PyArray_DATA(output)
+  cdef float* dist = NULL
+  if distances is not None:
+    dist = <float*>np.PyArray_DATA(distances)
 
   # Only equality with zero matters, so signed 
   # integers and booleans can be read as unsigned.
@@ -431,39 +486,37 @@ def expand_labels(
   elif data.dtype in (np.uint8, np.int8, bool):
     _expand_labels_typed[uint8_t](
       <uint8_t*>src, <uint8_t*>dest,
-      features, shape, weights, black_border, parallel, reverse
+      features, dist, shape, weights, black_border, parallel, reverse
     )
   elif data.dtype in (np.uint16, np.int16):
     _expand_labels_typed[uint16_t](
       <uint16_t*>src, <uint16_t*>dest,
-      features, shape, weights, black_border, parallel, reverse
+      features, dist, shape, weights, black_border, parallel, reverse
     )
   elif data.dtype in (np.uint32, np.int32):
     _expand_labels_typed[uint32_t](
       <uint32_t*>src, <uint32_t*>dest,
-      features, shape, weights, black_border, parallel, reverse
+      features, dist, shape, weights, black_border, parallel, reverse
     )
   elif data.dtype in (np.uint64, np.int64):
     _expand_labels_typed[uint64_t](
       <uint64_t*>src, <uint64_t*>dest,
-      features, shape, weights, black_border, parallel, reverse
+      features, dist, shape, weights, black_border, parallel, reverse
     )
   elif data.dtype == np.float32:
     _expand_labels_typed[float](
       <float*>src, <float*>dest,
-      features, shape, weights, black_border, parallel, reverse
+      features, dist, shape, weights, black_border, parallel, reverse
     )
   elif data.dtype == np.float64:
     _expand_labels_typed[double](
       <double*>src, <double*>dest,
-      features, shape, weights, black_border, parallel, reverse
+      features, dist, shape, weights, black_border, parallel, reverse
     )
   else:
     raise TypeError(f"Data type not supported: {data.dtype}")
 
-  if return_features:
-    return output, features
-  return output
+  return output, features, distances
 
 def edt1d(data, anisotropy=1.0, native_bool black_border=False):
   result = edt1dsq(data, anisotropy, black_border)
