@@ -374,3 +374,48 @@ def test_voxel_graph_examples_png():
     out = "/tmp/edt_voxel_graph_examples.png"
     fig.savefig(out, dpi=120, bbox_inches="tight")
     plt.close(fig)
+
+
+def _graph_with_walls(shape, walls, holes, rng):
+    """A graph with walls inside a label, and its distances by brute force."""
+    dims = len(shape)
+    labels = (rng.random(shape) >= holes).astype(np.uint8)
+    graph = edt.build_graph(labels)
+    size = rng.choice([0.5, 1.0, 3.0], dims)
+    where = np.indices(shape).reshape(dims, -1).T
+    expected = np.full(labels.size, np.inf)
+    for q in np.argwhere(labels == 0):
+        expected = np.minimum(expected, (((where - q) * size) ** 2).sum(1))
+    for _ in range(walls):
+        axis, p = rng.integers(dims), rng.integers(0, shape)
+        if p[axis] + 1 == shape[axis]:
+            continue
+        graph[tuple(p)] &= ~graph.dtype.type(1 << (2 * (dims - 1 - axis) + 1))
+        # A wall counts as the voxel on its other side.
+        offset = where - p
+        offset[:, axis] = np.where(offset[:, axis] <= 0, 1 - offset[:, axis], offset[:, axis])
+        expected = np.minimum(expected, ((offset * size) ** 2).sum(1))
+    expected = np.where(labels.ravel() != 0, expected, 0).reshape(shape)
+    return labels, graph, size, expected
+
+
+def test_walls_inside_labels_match_brute_force():
+    # Walls used to be seen only from the lines that cross them.
+    rng = np.random.default_rng(7)
+    shapes = [(30, 70), (2, 40), (40, 2), (1, 9), (9, 12, 11), (2, 1, 2), (5, 4, 6, 5), (3, 2, 3, 2, 4)]
+    for shape in shapes:
+        for walls, holes in ((1, 0), (2, 0), (6, 0), (40, 0.01), (300, 0.05)):
+            labels, graph, size, expected = _graph_with_walls(shape, walls, holes, rng)
+            for parallel in (1, 4):
+                got = edt.edtsq_graph(graph, anisotropy=size, parallel=parallel)
+                np.testing.assert_allclose(got, expected, rtol=1e-5)
+
+
+def test_wall_is_symmetric():
+    results = []
+    for axis in (0, 1):
+        voxel_graph = np.full((7, 7), 0b1111, dtype=np.uint8)
+        voxel_graph[3, 3] &= 0b1111 ^ (0b0100 if axis == 0 else 0b0001)
+        results.append(edt.edtsq(np.ones((7, 7), np.uint8), voxel_graph=voxel_graph))
+    np.testing.assert_array_equal(results[0], results[1].T)
+    assert np.isfinite(results[0]).all()

@@ -647,8 +647,232 @@ inline void edt_pass_parabolic_from_graph_fused_parallel(
 }
 
 //-----------------------------------------------------------------------------
+// Walls that end inside a label
+//-----------------------------------------------------------------------------
+
+// Lowers line[x] to min(line[x], f[q] + (w * (x - q))^2) over the sorted
+// positions q, using their lower envelope. Results of `top` or more are not
+// needed and may be left out. v and z are scratch space.
+inline void lower_by_parabolas(
+    const std::vector<float>& f, const std::vector<int64_t>& positions,
+    std::vector<float>& line, const float w, const float top,
+    std::vector<int64_t>& v, std::vector<double>& z
+) {
+    const double n = double(line.size());
+    const float wsq = w * w;
+    v.clear();
+    z.clear();
+    for (const int64_t q : positions) {
+        double start = -std::numeric_limits<double>::infinity();
+        while (!v.empty()) {
+            const int64_t p = v.back();
+            const double s = (double(f[q]) - double(f[p])) / (2.0 * wsq * double(q - p))
+                             + 0.5 * double(q + p);
+            if (s > z.back()) {
+                start = s;
+                break;
+            }
+            v.pop_back();
+            z.pop_back();
+        }
+        v.push_back(q);
+        z.push_back(start);
+    }
+    for (size_t j = 0; j < v.size(); j++) {
+        const float fq = f[v[j]];
+        if (fq >= top) continue;
+        const double q = double(v[j]);
+        const double reach = std::sqrt(double(top) - double(fq)) / w + 1;
+        // One voxel of overlap absorbs rounding; the minimum makes it harmless.
+        const double stop = j + 1 < v.size() ? z[j + 1] + 2 : n;
+        const int64_t begin = int64_t(std::max({0.0, z[j] - 1, q - reach}));
+        const int64_t end = int64_t(std::min({n, stop, q + reach + 1}));
+        for (int64_t x = begin; x < end; x++) {
+            const float d = float(int(x - v[j]));
+            const float value = fq + wsq * d * d;
+            line[x] = value < line[x] ? value : line[x];
+        }
+    }
+}
+
+/*
+ * The pass along `axis` only sees a wall from the lines that cross it. The
+ * axes processed later carry that sideways, but those processed before it
+ * (all axes after `axis`) do not. This does, by lowering `output`.
+ *
+ * Only loose ends matter. Say there is a wall between voxels p and p+1 of a
+ * line. Seen from the side of a neighboring line, it is no nearer than that
+ * line's own wall at p, or than a wall between the two lines at p or p+1.
+ * Only if there is neither does the wall have to be carried over. Graphs
+ * built from labels have no loose ends.
+ */
+template <typename GRAPH_T>
+inline void spread_wall_ends(
+    const GRAPH_T* graph,
+    float* output,
+    const size_t* shape,
+    const size_t* strides,
+    const size_t dims,
+    const size_t axis,
+    const float* anisotropy,
+    const int parallel
+) {
+    const float inf = std::numeric_limits<float>::infinity();
+    const size_t n = shape[axis];
+    const size_t slice = strides[axis];     // voxels with one position along axis
+    const size_t block = n * slice;
+    const size_t total = strides[0] * shape[0];
+    const size_t nx = shape[dims - 1];
+    if (n < 2) return;
+
+    // Find the voxels before each wall that has a loose end.
+    const int wall_shift = int(2 * (dims - 1 - axis) + 1);
+    std::vector<size_t> ends;
+    std::mutex ends_mutex;
+    const size_t rows = total / nx;
+    size_t threads = compute_threads(parallel, rows, nx);
+    dispatch_parallel(threads, rows, threads, [&](size_t begin, size_t end) {
+        std::vector<size_t> found;
+        for (size_t row = begin; row < end; row++) {
+            const size_t base = row * nx;
+            if (base / slice % n == n - 1) continue;
+            for (size_t side = dims - 1; side > axis; side--) {
+                const bool inner = side == dims - 1;
+                const size_t step = strides[side];
+                if (!inner && base / step % shape[side] == shape[side] - 1) continue;
+                const int side_shift = int(2 * (dims - 1 - side) + 1);
+                const GRAPH_T* a = graph + base;          // this line
+                const GRAPH_T* b = a + step;              // the neighboring line
+                const GRAPH_T* next = a + slice;          // this line, across the wall
+                const size_t len = inner ? nx - 1 : nx;
+                auto loose = [&](size_t x) {
+                    return GRAPH_T(GRAPH_T(GRAPH_T(a[x] ^ b[x]) >> wall_shift)
+                                   & GRAPH_T(GRAPH_T(a[x] & next[x]) >> side_shift));
+                };
+                GRAPH_T any = 0;
+                for (size_t x = 0; x < len; x++) any |= loose(x);
+                if (!(any & 1)) continue;
+                for (size_t x = 0; x < len; x++) {
+                    if (!(loose(x) & 1)) continue;
+                    const bool open = (a[x] >> wall_shift) & 1;
+                    found.push_back(base + x + (open ? step : 0));
+                }
+            }
+        }
+        if (!found.empty()) {
+            std::lock_guard<std::mutex> lock(ends_mutex);
+            ends.insert(ends.end(), found.begin(), found.end());
+        }
+    });
+    if (ends.empty()) return;
+    std::sort(ends.begin(), ends.end());
+
+    // Each slice is independent: collect the ends that can matter to it, then
+    // spread them along the axes after `axis`.
+    const float w = anisotropy[axis];
+    const size_t slices = total / slice;
+    threads = compute_threads(parallel, slices, slice);
+    dispatch_parallel(threads, slices, threads * ND_CHUNKS_PER_THREAD, [&](size_t begin, size_t end) {
+        std::vector<float> field(slice, inf);     // squared distance to the ends
+        std::vector<float> f, line, lowest, spread;
+        std::vector<int64_t> positions, v;
+        std::vector<double> z;
+        for (size_t t = begin; t < end; t++) {
+            float* out = output + t * slice;
+            const size_t base = t / n * block;
+            const int64_t y = int64_t(t % n);
+            const auto lo = std::lower_bound(ends.begin(), ends.end(), base);
+            const auto hi = std::lower_bound(lo, ends.end(), base + block);
+            if (lo == hi) continue;
+
+            // Ends farther than the largest distance in the slice cannot matter.
+            float top = 0;
+            for (size_t i = 0; i < slice; i++) top = out[i] > top ? out[i] : top;
+            const int64_t reach = int64_t(std::min(double(n), std::sqrt(double(top)) / w + 1));
+            const size_t first = size_t(std::max<int64_t>(0, y - reach));
+            const size_t last = std::min(n, size_t(y + reach + 1));
+            const auto from = std::lower_bound(lo, hi, base + first * slice);
+            const auto to = std::lower_bound(from, hi, base + last * slice);
+            bool used = false;
+            for (auto it = from; it != to; ++it) {
+                const int64_t p = int64_t((*it - base) / slice);
+                const float d = w * float(int(y <= p ? p + 1 - y : y - p));
+                if (d * d >= top) continue;
+                float& value = field[(*it - base) % slice];
+                value = std::min(value, d * d);
+                used = true;
+            }
+            if (!used) continue;
+
+            for (size_t side = dims - 1; side > axis; side--) {
+                const size_t len = shape[side];
+                const size_t step = strides[side];
+                const bool final_axis = side == axis + 1;
+                if (side < dims - 1) {
+                    // With few sources in reach, whole rows at a time are
+                    // faster than lower envelopes across them.
+                    const float ws = anisotropy[side];
+                    const int64_t span = int64_t(std::min(double(len), std::sqrt(double(top)) / ws + 1));
+                    lowest.assign(slice / step, inf);
+                    size_t sources = 0;
+                    for (size_t row = 0; row < lowest.size(); row++) {
+                        const float* from_row = field.data() + row * step;
+                        float low = inf;
+                        for (size_t k = 0; k < step; k++) low = from_row[k] < low ? from_row[k] : low;
+                        lowest[row] = low;
+                        sources += low < top;
+                    }
+                    if (double(sources) * double(std::min(int64_t(len), 2 * span + 1)) <= 32.0 * double(lowest.size())) {
+                        if (!final_axis) spread.assign(slice, inf);
+                        float* target = final_axis ? out : spread.data();
+                        for (size_t row = 0; row < lowest.size(); row++) {
+                            if (lowest[row] >= top) continue;
+                            const int64_t q = int64_t(row % len);
+                            const float* from_row = field.data() + row * step;
+                            const int64_t stop = std::min(int64_t(len), q + span + 1);
+                            for (int64_t x = std::max<int64_t>(0, q - span); x < stop; x++) {
+                                const float d = ws * float(int(x - q));
+                                const float add = d * d;
+                                if (lowest[row] + add >= top) continue;
+                                float* to_row = target + (int64_t(row) - q + x) * int64_t(step);
+                                for (size_t k = 0; k < step; k++) {
+                                    const float value = from_row[k] + add;
+                                    to_row[k] = value < to_row[k] ? value : to_row[k];
+                                }
+                            }
+                        }
+                        if (!final_axis) field.swap(spread);
+                        continue;
+                    }
+                }
+                f.resize(len);
+                line.resize(len);
+                for (size_t outer = 0; outer < slice; outer += len * step) {
+                    for (size_t inner = 0; inner < step; inner++) {
+                        const size_t start = outer + inner;
+                        positions.clear();
+                        for (size_t x = 0; x < len; x++) {
+                            f[x] = field[start + x * step];
+                            if (f[x] < top) positions.push_back(int64_t(x));
+                        }
+                        if (positions.empty()) continue;
+                        float* target = (final_axis ? out : field.data()) + start;
+                        for (size_t x = 0; x < len; x++) line[x] = target[x * step];
+                        lower_by_parabolas(f, positions, line, anisotropy[side], top, v, z);
+                        for (size_t x = 0; x < len; x++) target[x * step] = line[x];
+                    }
+                }
+            }
+            std::fill(field.begin(), field.end(), inf);
+        }
+    });
+}
+
+//-----------------------------------------------------------------------------
 // Full EDT from Voxel Graph
 //-----------------------------------------------------------------------------
+
+// from_labels: the graph was built from labels, so no wall ends inside one.
 
 template <typename GRAPH_T>
 inline void edtsq_from_graph(
@@ -658,7 +882,8 @@ inline void edtsq_from_graph(
     const float* anisotropy,
     const size_t dims,
     const bool black_border,
-    const int parallel
+    const int parallel,
+    const bool from_labels = false
 ) {
     if (dims == 0) return;
 
@@ -701,6 +926,11 @@ inline void edtsq_from_graph(
             shape, strides, dims, axis, axis_bit,
             anisotropy[axis], black_border, parallel
         );
+        if (!from_labels) {
+            spread_wall_ends<GRAPH_T>(
+                graph, output, shape, strides, dims, axis, anisotropy, parallel
+            );
+        }
     }
 }
 
@@ -894,7 +1124,7 @@ inline void _edtsq_fused_typed(
 ) {
     std::unique_ptr<GRAPH_T[]> graph(new GRAPH_T[total]);
     build_connectivity_graph<T, GRAPH_T>(labels, graph.get(), shape, dims, parallel);
-    edtsq_from_graph<GRAPH_T>(graph.get(), output, shape, anisotropy, dims, black_border, parallel);
+    edtsq_from_graph<GRAPH_T>(graph.get(), output, shape, anisotropy, dims, black_border, parallel, /*from_labels=*/true);
 }
 
 template <typename T>
