@@ -76,8 +76,8 @@ for label, image in edt.each(labels, dt, in_place=True):
 
 # Constrained connectivity via voxel_graph: each voxel encodes which
 # of its 2*ndim directions are permissible as a bitmask (uint8).
-# Voxels with an impermissible direction are treated as eroded
-# by 0.5 in that direction instead of being 1 unit from black.
+# The voxel on the other side of an impermissible direction counts as
+# black (1 unit away), as if it had a different label.
 # WARNING: This is an experimental feature and uses 8x+ memory.
 graph = np.zeros(labels.shape, dtype=np.uint8)
 graph |= 0b00111111 # all 6 directions permissible (-z +z -y +y -x +x)
